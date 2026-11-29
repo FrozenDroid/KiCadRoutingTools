@@ -11597,7 +11597,7 @@ For differential pair routing, use route_diff.py:
                              f"so routes run along the axes. The smoother prices shortcuts the same way. 0=disabled (default: {defaults.DIAGONAL_COST})")
     parser.add_argument("--diagonal-chamfer", type=float, default=defaults.DIAGONAL_CHAMFER,
                         help="With --diagonal-cost: the smoother cuts each 90-degree corner with a 45-degree chamfer "
-                             f"this far along each leg, in mm, where it clears. 0=keep the corners (default: {defaults.DIAGONAL_CHAMFER})")
+                             f"this far along each leg, in mm, where it clears, else a shorter one down to two track widths. 0=keep the corners (default: {defaults.DIAGONAL_CHAMFER})")
     parser.add_argument("--bus", action="store_true",
                         help="Enable auto-detection and routing of bus groups (nets with clustered endpoints)")
     parser.add_argument("--bus-detection-radius", type=float, default=defaults.BUS_DETECTION_RADIUS,

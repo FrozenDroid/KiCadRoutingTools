@@ -5521,6 +5521,11 @@ def prune_grazing_segments(results, pcb_data: PCBData, scope_net_ids=None,
 # _SMOOTH_DEGENERATE_LEG mm is neither emitted nor counted.
 _SMOOTH_TIE_TOL = 1e-9
 _SMOOTH_DEGENERATE_LEG = 1e-5
+# --diagonal-chamfer: a corner whose full cut does not fit tries cuts this much
+# shorter, down to _CHAMFER_FLOOR_TRACK_WIDTHS track widths.
+_CHAMFER_STEP = 0.05
+_CHAMFER_FLOOR_TRACK_WIDTHS = 2.0
+_CHAMFER_OVERLAP = 0.005  # mm a kept chamfer must overlap a pad / via / track it keeps
 #: A pad field is a CORRIDOR when the space between adjacent pads admits fewer
 #: than this many routing channels -- one channel being `track_width + 2 *
 #: clearance`, what it costs to thread one track between two pieces of copper.
@@ -5988,7 +5993,8 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
     from routing_defaults import NPTH_TO_TRACK_CLEARANCE
     from check_drc import (board_edge_geometry, _point_on_board,
                            _segment_to_rings_distance, point_to_pad_distance,
-                           npth_slot_capsules, segment_to_npth_slots_distance)
+                           npth_slot_capsules, segment_to_npth_slots_distance,
+                           segment_to_pad_copper_distance)
     from connectivity import COINCIDENCE_TOL
     from obstacle_map import resolve_hole_clearance
     from keep_away import band_meter
@@ -6043,6 +6049,7 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
         if _diag_sur > 0 else 0.0
     _diag_free = _diag_cut * math.sqrt(2.0)
     _diag_corner = _diag_cut
+    _chamfer_floor_k = _CHAMFER_FLOOR_TRACK_WIDTHS
 
     def _wlen(a, b):
         return _diag_weighted_len(a, b, _diag_sur, _diag_free)
@@ -6323,9 +6330,12 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
             # segments -- a third endpoint there (other width, other layer via a
             # barrel, a tee) makes it an anchor.
             inc = defaultdict(int)
+            inc_layer = defaultdict(int)
             for s in net_segs:
                 inc[vk(s.start_x, s.start_y)] += 1
                 inc[vk(s.end_x, s.end_y)] += 1
+                inc_layer[(s.layer, vk(s.start_x, s.start_y))] += 1
+                inc_layer[(s.layer, vk(s.end_x, s.end_y))] += 1
             via_pts = {vk(v.x, v.y) for v in net_vias}
 
             def pad_reach(pad):
@@ -6360,8 +6370,28 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                     return False
 
                 def interior(v):
-                    return (len(gadj[v]) == 2 and inc[v] == 2 and v not in via_pts
-                            and not pad_anchored(v[0], v[1]))
+                    return ((_diag_cut > 0 and square_corner_ok(v))
+                            or (len(gadj[v]) == 2 and inc[v] == 2 and v not in via_pts
+                                and not pad_anchored(v[0], v[1])))
+
+                def square_corner_ok(v):
+                    # A 90-degree corner of exactly two same-layer segments and
+                    # no via stays in its chain for the chamfer pass, even
+                    # where it touches a pad or another layer's track ends.
+                    segs2 = gadj[v]
+                    if len(segs2) != 2 or inc_layer[(layer, v)] != 2 or v in via_pts:
+                        return False
+                    d = []
+                    for t in segs2:
+                        if vk(t.start_x, t.start_y) == v:
+                            d.append((t.end_x - t.start_x, t.end_y - t.start_y))
+                        else:
+                            d.append((t.start_x - t.end_x, t.start_y - t.end_y))
+                    (ax, ay), (bx, by) = d
+                    la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+                    return (la > 1e-6 and lb > 1e-6
+                            and min(abs(ax), abs(ay)) < 1e-6 and min(abs(bx), abs(by)) < 1e-6
+                            and abs(ax * bx + ay * by) < 1e-6 * la * lb)
 
                 anchors = [v for v in gadj if not interior(v)]
                 used = set()
@@ -6718,14 +6748,49 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                                     k += 1
                             return res
 
+                        def chamfer_fits(c, ux, uy, vx, vy, cut):
+                            """Corner c's chamfer (p1, p2) at this cut if it
+                            clears, puts no more keep-away band track than the
+                            corner it replaces and strands no same-net touch;
+                            else None."""
+                            # Move only the coordinate along each leg, so the
+                            # shortened legs stay exactly on their axis.
+                            p1 = ((c[0] - math.copysign(cut, ux), c[1]) if abs(ux) > abs(uy)
+                                  else (c[0], c[1] - math.copysign(cut, uy)))
+                            p2 = ((c[0] + math.copysign(cut, vx), c[1]) if abs(vx) > abs(vy)
+                                  else (c[0], c[1] + math.copysign(cut, vy)))
+                            removed = ((p1, c), (c, p2))
+                            # A touch the removed corner made (within the
+                            # tolerance) must overlap the chamfer outright.
+                            for tx, ty, _k, r in touches:
+                                if any(_pt_seg_dist(tx, ty, q[0], q[1], e[0], e[1]) < r
+                                       for q, e in removed) and \
+                                        _pt_seg_dist(tx, ty, p1[0], p1[1], p2[0], p2[1]) \
+                                        >= r - COINCIDENCE_TOL - _CHAMFER_OVERLAP:
+                                    return None
+                            for pad, _k in pad_touches:
+                                if any(segment_to_pad_copper_distance(
+                                        q[0], q[1], e[0], e[1], pad) <= w / 2.0 + COINCIDENCE_TOL
+                                       for q, e in removed) and \
+                                        segment_to_pad_copper_distance(
+                                            p1[0], p1[1], p2[0], p2[1], pad) \
+                                        >= w / 2.0 - _CHAMFER_OVERLAP:
+                                    return None
+                            if not clears_m(p1[0], p1[1], p2[0], p2[1]):
+                                return None
+                            if in_band is not None and \
+                                    band_m(p1[0], p1[1], p2[0], p2[1]) > \
+                                    band_m(p1[0], p1[1], c[0], c[1]) + \
+                                    band_m(c[0], c[1], p2[0], p2[1]) + 1e-9:
+                                return None
+                            return p1, p2
+
                         def chamfer_corners(tagged):
                             """Cut each axis-to-axis 90-degree corner of tagged
-                            with a 45-degree leg _diag_cut along each side (at
-                            most half of either leg) when the new leg clears,
-                            puts no more keep-away band track than the two leg
-                            ends it replaces, stays out of fine-pitch pad
-                            fields, and no same-net touch lies within reach of
-                            the copper it removes."""
+                            with a 45-degree leg: _diag_cut along each side (at
+                            most half of either leg), else the largest shorter
+                            cut down to _CHAMFER_FLOOR_TRACK_WIDTHS track widths
+                            that chamfer_fits."""
                             res = [tagged[0]]
                             for p in range(1, len(tagged) - 1):
                                 a, c, b = res[-1], tagged[p], tagged[p + 1]
@@ -6734,36 +6799,28 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                                 lu, lv = math.hypot(ux, uy), math.hypot(vx, vy)
                                 axis_u = min(abs(ux), abs(uy)) < 1e-6
                                 axis_v = min(abs(vx), abs(vy)) < 1e-6
-                                cut = round(min(_diag_cut, lu / 2.0, lv / 2.0), 4)
+                                top = round(min(_diag_cut, lu / 2.0, lv / 2.0), 4)
                                 if not (axis_u and axis_v and lu > 1e-6 and lv > 1e-6
                                         and abs(ux * vx + uy * vy) < 1e-6 * lu * lv
-                                        and cut > _SMOOTH_DEGENERATE_LEG * 10):
+                                        and top > _SMOOTH_DEGENERATE_LEG * 10):
                                     res.append(c)
                                     continue
-                                # Move only the coordinate along each leg, so
-                                # the shortened legs stay exactly on their axis.
-                                # (cut is rounded once, so the chamfer is exactly 45 degrees.)
-                                p1 = ((c[0] - math.copysign(cut, ux), c[1]) if abs(ux) > abs(uy)
-                                      else (c[0], c[1] - math.copysign(cut, uy)))
-                                p2 = ((c[0] + math.copysign(cut, vx), c[1]) if abs(vx) > abs(vy)
-                                      else (c[0], c[1] + math.copysign(cut, vy)))
-                                reach = cut * math.sqrt(2.0)
-                                near = any(math.hypot(tx - c[0], ty - c[1]) < reach + r
-                                           for tx, ty, _k, r in touches) or any(
-                                    point_to_pad_distance(c[0], c[1], pad)
-                                    < reach + w / 2.0 + COINCIDENCE_TOL
-                                    for pad, _k in pad_touches)
-                                if near or (_dense_boxes and _in_dense_field(
-                                        p1[0], p1[1], p2[0], p2[1])) \
-                                        or not clears_m(p1[0], p1[1], p2[0], p2[1]) or (
-                                        in_band is not None and
-                                        band_m(p1[0], p1[1], p2[0], p2[1]) >
-                                        band_m(p1[0], p1[1], c[0], c[1]) +
-                                        band_m(c[0], c[1], p2[0], p2[1]) + 1e-9):
+                                floor = min(top, max(_chamfer_floor_k * w, _SMOOTH_DEGENERATE_LEG * 10))
+                                cuts = [top]
+                                while cuts[-1] - _CHAMFER_STEP > floor + 1e-9:
+                                    cuts.append(round(cuts[-1] - _CHAMFER_STEP, 4))
+                                if cuts[-1] > floor + 1e-9:
+                                    cuts.append(round(floor, 4))
+                                fit = None
+                                for cut in cuts:
+                                    fit = chamfer_fits(c, ux, uy, vx, vy, cut)
+                                    if fit is not None:
+                                        break
+                                if fit is None:
                                     res.append(c)
                                     continue
-                                res.append((p1[0], p1[1], None))
-                                res.append((p2[0], p2[1], None))
+                                res.append((fit[0][0], fit[0][1], None))
+                                res.append((fit[1][0], fit[1][1], None))
                             res.append(tagged[-1])
                             return res
 
