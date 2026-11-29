@@ -1063,6 +1063,11 @@ def _repair_planes_all(
     join_design_rules: Optional[object] = None,
     netclass_width_floors: Optional[Dict[int, float]] = None,
     layer_costs: Optional[List[float]] = None,
+    # #277: each plane net's own via ({net name: (diameter, drill)}), its net
+    # class or .kicad_dru via as the calling route step resolved it. By NAME,
+    # because the CLI leg re-parses the board. None or {}: every repair via
+    # is the run via.
+    net_vias_by_name: Optional[Dict[str, Tuple[float, float]]] = None,
     no_bga_zone: bool = False,
     progress_callback=None,
     cancel_check=None,
@@ -1323,6 +1328,31 @@ def _repair_planes_all(
     # #1452) never applied -- a 0.8 mm class net shipped a 3.25 mm pad-repair
     # trace at 0.2 mm, 2 mm from the nearest pad.
     apply_net_widths(config, net_track_widths, netclass_width_floors)
+    # #277: a plane net's repair copper -- its region joins, pad taps and
+    # last-resort vias -- is drawn at the net's own via, so a +3V3 class of
+    # 0.8 mm gets 0.8 mm repair vias, not the run via. The run via stays the
+    # size of the signal nets' sub-runs. Under --escalation off there is no
+    # smaller rung, so a repair that cannot fit the net's via fails and the
+    # plane stays reported split instead of shipping a smaller via.
+    _nv_by_id277 = {}
+    if net_vias_by_name and pcb_data is not None:
+        for _nid277, _n277 in pcb_data.nets.items():
+            _v277 = net_vias_by_name.get(getattr(_n277, 'name', None))
+            if _v277:
+                _nv_by_id277[_nid277] = (float(_v277[0]), float(_v277[1]))
+    _ncfg_memo277 = {}
+
+    def _plane_via(nid):
+        return _nv_by_id277.get(nid, (via_size, via_drill))
+
+    def _net_cfg(nid):
+        if nid not in _ncfg_memo277:
+            _vs, _vd = _plane_via(nid)
+            _ncfg_memo277[nid] = (
+                config if (abs(_vs - config.via_size) < 1e-9
+                           and abs(_vd - config.via_drill) < 1e-9)
+                else replace(config, via_size=_vs, via_drill=_vd))
+        return _ncfg_memo277[nid]
     _join_widths = _plane_join_width_resolver(
         config, pcb_data, input_file, net_ids, net_track_widths,
         net_layer_widths, min_track_width, max_track_width,
@@ -1845,6 +1875,8 @@ def _repair_planes_all(
         if cancel_check and cancel_check():
             print("\nPlane repair cancelled")
             break
+        _ncfg = _net_cfg(net_id)
+        _pvs, _pvd = _plane_via(net_id)
         # Build per-layer zone clearances for all layers with zones for this net
         # These are used in flood fill to determine what the zone fill connects
         zone_clearances: Dict[str, float] = {}
@@ -1900,7 +1932,7 @@ def _repair_planes_all(
             else:
                 print(f"  Pad repair: {len(unconnected)} pad(s) with no connection to the {net_name} plane:")
                 tap_config = replace(
-                    config,
+                    _ncfg,
                     layers=routing_layers,
                     hole_to_hole_clearance=hole_to_hole_clearance
                 )
@@ -1965,8 +1997,8 @@ def _repair_planes_all(
                     result = tap_pad_with_escalation(
                         pad, pad_layer, net_id, pcb_data, tap_config,
                         max_search_radius=max_search_radius,
-                        via_size=via_size,
-                        via_drill=via_drill,
+                        via_size=_pvs,
+                        via_drill=_pvd,
                         verbose=verbose,
                         fine_for_all=True,  # last-resort repair: escalate every failed pad
                         distant_trace_radius=distant_radius,
@@ -1989,7 +2021,7 @@ def _repair_planes_all(
                         # (the ripped nets are re-routed after the repair pass).
                         rr = _tap_pad_with_ripup(
                             pad, pad_layer, net_id, pcb_data, tap_config, config,
-                            max_search_radius, via_size, via_drill, max_rip_nets,
+                            max_search_radius, _pvs, _pvd, max_rip_nets,
                             plane_net_ids, result, ripped_net_ids, verbose,
                             distant_trace_radius=distant_radius,
                             shared_via_maps=shared_maps,
@@ -2081,7 +2113,7 @@ def _repair_planes_all(
             exclude_net_ids={net_id},
             routing_layers=routing_layers,
             pcb_data=pcb_data,
-            config=config,
+            config=_ncfg,
             # Base keep-outs use the min connection width; the widen step then
             # passes the extra half-width to the router, which now does an exact
             # swept-capsule clearance check (issues #156/#173), so a wide (e.g.
@@ -2111,7 +2143,7 @@ def _repair_planes_all(
             plane_layer=primary_layer,
             zone_bounds=zone_bounds,
             pcb_data=pcb_data,
-            config=config,
+            config=_ncfg,
             base_obstacles=base_obstacles,
             layer_map=layer_map,
             zone_clearance=max_zone_clearance,
@@ -2194,7 +2226,7 @@ def _repair_planes_all(
                 plane_layer=_flayer,
                 zone_bounds=zone_bounds,
                 pcb_data=pcb_data,
-                config=config,
+                config=_ncfg,
                 base_obstacles=base_obstacles,
                 layer_map=layer_map,
                 zone_clearance=max_zone_clearance,
@@ -2787,7 +2819,7 @@ def _repair_planes_all(
                 exclude_net_ids={_nid},
                 routing_layers=routing_layers,
                 pcb_data=pcb_data,
-                config=config,
+                config=_net_cfg(_nid),
                 track_width=_rmin,
                 track_via_clearance=track_via_clearance,
                 hole_to_hole_clearance=hole_to_hole_clearance)
@@ -2797,7 +2829,7 @@ def _repair_planes_all(
                 plane_layer=_ctx['primary_layer'],
                 zone_bounds=_ctx['zone_bounds'],
                 pcb_data=pcb_data,
-                config=config,
+                config=_net_cfg(_nid),
                 base_obstacles=_b2,
                 layer_map=_lm2,
                 zone_clearance=_ctx['max_zone_clearance'],
@@ -3172,21 +3204,28 @@ def _repair_planes_all(
         # escalation_rungs: empty under --escalation off, raised to the
         # board's own minimums under board (#857).
         _ladder = escalation_rungs(_ncu)
-        _cands = [(via_size, via_drill, False)]
-        # rung_tier: the tier rung each was made from (#1914), so the
-        # nominal rung's ring-holding and last-resort vias are not escalations
-        _cands += [(f['via_diameter'], f['via_drill'], rung_tier(_ladder, _i) > 0)
-                   for _i, f in enumerate(_ladder)]
-        via_pairs, _escalated_pairs = [], set()
-        for _vd, _dr, _is_esc in _cands:
-            _vd, _dr = round(_vd, 3), round(_dr, 3)
-            if _dr < _vd <= via_size + 1e-9 and (_vd, _dr) not in via_pairs:
-                via_pairs.append((_vd, _dr))
-                if _is_esc:
-                    _escalated_pairs.add((_vd, _dr))
+        # #277: per net, from the net's own via (_plane_via); a smaller rung
+        # only where the escalation policy gives one
+
+        def _via_ladder(_top_vs, _top_vd):
+            _cands = [(_top_vs, _top_vd, False)]
+            # rung_tier: the tier rung each was made from (#1914), so the
+            # nominal rung's ring-holding and last-resort vias are not escalations
+            _cands += [(f['via_diameter'], f['via_drill'], rung_tier(_ladder, _i) > 0)
+                       for _i, f in enumerate(_ladder)]
+            _pairs, _esc = [], set()
+            for _vd, _dr, _is_esc in _cands:
+                _vd, _dr = round(_vd, 3), round(_dr, 3)
+                if _dr < _vd <= _top_vs + 1e-9 and (_vd, _dr) not in _pairs:
+                    _pairs.append((_vd, _dr))
+                    if _is_esc:
+                        _esc.add((_vd, _dr))
+            return _pairs, _esc
         from check_drc import make_off_board_test
         _off_board = make_off_board_test(pcb_data.board_info)
         for net_id, (net_name, net_zone_layers) in unique_nets.items():
+            _pvs, _pvd = _plane_via(net_id)
+            via_pairs, _escalated_pairs = _via_ladder(_pvs, _pvd)
             net_segs = [s for s in pcb_data.segments if s.net_id == net_id]
             net_vias = [v for v in pcb_data.vias if v.net_id == net_id]
             net_pads = pcb_data.pads_by_net.get(net_id, [])
@@ -3218,7 +3257,7 @@ def _repair_planes_all(
             # is no closer to the edge than the pad itself (the fab accepts that),
             # and an edge pad would otherwise be unconnectable -- which is what made
             # the normal tap fall back to a bogus reuse in the first place.
-            tap_config = replace(config, layers=routing_layers,
+            tap_config = replace(_net_cfg(net_id), layers=routing_layers,
                                  hole_to_hole_clearance=hole_to_hole_clearance,
                                  board_edge_clearance=0.0)
             # Cross-pad via-map reuse for this net's forced-via sweep (#263). A
@@ -3315,7 +3354,7 @@ def _repair_planes_all(
                                 warn_fab_escalation(
                                     f"last-resort plane via for net "
                                     f"{net_id} ({vtry}/{dtry}mm)")
-                            note_narrowing(net_id, 'via_diameter', via_size, vtry,
+                            note_narrowing(net_id, 'via_diameter', _pvs, vtry,
                                            'last-resort plane via')
                             break
                     if result is not None and result.success \
@@ -3392,10 +3431,10 @@ def _repair_planes_all(
                             # config.clearance in the edge keep-out, letting the fallback
                             # trace graze the outline sub-fab (ulx3s In2.Cu at 0.0). Cap
                             # it at the pad's own edge distance, as the via tap above does.
-                            replace(tap_config, via_size=via_size, via_drill=via_drill,
+                            replace(tap_config, via_size=_pvs, via_drill=_pvd,
                                     board_edge_clearance=_pad_edge),
                             max_search_radius=max_search_radius,
-                            via_size=via_size, via_drill=via_drill,
+                            via_size=_pvs, via_drill=_pvd,
                             verbose=verbose, fine_for_all=True, pour_trace_only=True,
                             distant_trace_radius=max_search_radius, disable_reuse=True,
                             plane_oracle=sweep_oracle,

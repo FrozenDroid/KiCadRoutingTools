@@ -2016,7 +2016,9 @@ def _via_drill_radius(via, fallback: float) -> float:
 #: The per-net WIDTH maps a GridRouteConfig keys by net id, which a caller
 #: hands the oracle by NAME (#1133): the weld's power-layer discipline
 #: (power_net_widths membership) and its width ladder (get_net_track_width).
-ORACLE_WIDTH_MAPS = ('power_net_widths', 'net_track_widths', 'net_layer_widths')
+# net_via_sizes (#277): each link's vias are its net's own, like its width
+ORACLE_WIDTH_MAPS = ('power_net_widths', 'net_track_widths', 'net_layer_widths',
+                     'net_via_sizes')
 
 
 def oracle_net_widths_by_name(config, nets, fields=ORACLE_WIDTH_MAPS) -> dict:
@@ -2260,6 +2262,8 @@ def oracle_reconnect(board_file: str, net_names, config,
     # carry either away. A field-for-field copy, so a board with no map
     # routes exactly as before.
     config = replace(config)
+    # #277: the run via, which a link of a net without a via of its own uses
+    _run_via277 = (config.via_size, config.via_drill)
     # The caller's drill-to-drill floor is the hole_to_hole_clearance argument
     # (every caller passes its run's); the configs the callers build carry the
     # dataclass's 0.20, and the oracle's #649b stitching via and its rescue
@@ -2809,6 +2813,11 @@ def oracle_reconnect(board_file: str, net_names, config,
                 config.net_clearance_floor = max(
                     config.clearance,
                     config.net_clearances.get(net_id, 0.0))
+            # #277: and its vias are its net's own (net class / .kicad_dru),
+            # which the via ladder starts from; the obstacle map is per net
+            # (`_obs_key`), so it is built for this via.
+            _v277 = (config.net_via_sizes or {}).get(net_id) or _run_via277
+            config.via_size, config.via_drill = float(_v277[0]), float(_v277[1])
             _key = (net_name, round(ax, 2), round(ay, 2),
                     round(bx, 2), round(by, 2))
             _attempt = attempted.get(_key, 0)
@@ -3954,6 +3963,7 @@ def oracle_reconnect(board_file: str, net_names, config,
             routed += 1
             progress = True
 
+        config.via_size, config.via_drill = _run_via277
         _note_net_names(pcb_data)   # #1133: this round's ids, by name
         if new_sexprs or content_dirty:
             if new_sexprs:

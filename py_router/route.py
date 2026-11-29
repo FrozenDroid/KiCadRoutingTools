@@ -397,6 +397,26 @@ from route_summary import (SUMMARY_SINK as _SUMMARY_SINK,          # noqa: E402
 # caller that forgets cannot reintroduce the recursion.
 _PLANE_FINALIZE_DEPTH = 0
 
+# #277: the outermost run's plane-cut record, for main's order retry
+# (_retry_plane_cut): the region joins and oracle links its plane finalize
+# added, which a plane that this run's tracks cut needs, and its pad pairs
+# connected and total.
+_PLANE_CUT: dict = {}
+
+
+def _counting_joins277(engine):
+    """#277: `engine` (repair_planes), adding the region joins each call
+    returns to _PLANE_CUT."""
+    def run(*args, **kwargs):
+        result = engine(*args, **kwargs)
+        try:
+            _PLANE_CUT['region_joins'] = (
+                _PLANE_CUT.get('region_joins', 0) + int(result[0]))
+        except (TypeError, IndexError, ValueError):
+            pass
+        return result
+    return run
+
 
 def _finalize_depth(delta: int) -> None:
     global _PLANE_FINALIZE_DEPTH
@@ -7628,6 +7648,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         summary['env_knobs'] = _ek653.active_env_knobs()   # dirty baseline
     except Exception:          # without re-reading logs
         pass
+    if final_reconcile and not _plane_finalize_active():
+        _PLANE_CUT.clear()
+        _PLANE_CUT.update(
+            region_joins=0, oracle_links=0,
+            pad_pairs=[summary.get('pad_pairs_connected', 0),
+                       summary.get('pad_pairs_total', 0)])
     print(f"JSON_SUMMARY: {json.dumps(summary)}")
     from route_summary import sink_summary
     sink_summary(summary)          # the sink and its printed-floor record
@@ -8042,6 +8068,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             _dsc1063(+1)
             from repair_planes import (
                 repair_planes as _rdp_engine, auto_detect_zones as _adz)
+            # #277: the region joins it adds count for _retry_plane_cut
+            _rdp_engine = _counting_joins277(_rdp_engine)
             from protected_nets import hands_off_names as _hands_off9
             _gui9 = bool(return_results)
             if _gui9:
@@ -8161,6 +8189,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                       f"{', '.join(sorted(set(_zn)))}")
                 import time as _time9
                 _t9 = _time9.time()
+                # #277: the plane nets' own vias (net class / .kicad_dru), by
+                # name, for the repair's joins, taps and last-resort vias
+                _nvbn277 = {pcb_data.nets[_n].name: tuple(_v)
+                            for _n, _v in (config.net_via_sizes or {}).items()
+                            if _n in pcb_data.nets}
                 # Live-board reuse (KICAD_PLANE_FINALIZE_LIVE=1): hand the
                 # engine THIS run's pcb_data instead of re-parsing the file it
                 # just wrote -- kills the parse and, bigger, reuses the
@@ -8261,6 +8294,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         net_track_widths=dict(config.net_track_widths or {}),
                         net_layer_widths=_net_layer_draw_widths(config, pcb_data),
                         join_design_rules=getattr(config, 'rules', None),
+                        # #277: each plane net's repair vias at its own via
+                        net_vias_by_name=_nvbn277,
                         netclass_width_floors=dict(
                             getattr(config, 'netclass_width_floors', None) or {}),
                         # #658: the chain's layer economics reach the
@@ -8365,6 +8400,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         net_track_widths=dict(config.net_track_widths or {}),
                         net_layer_widths=_net_layer_draw_widths(config, pcb_data),
                         join_design_rules=getattr(config, 'rules', None),
+                        # #277: each plane net's repair vias at its own via
+                        net_vias_by_name=_nvbn277,
                         netclass_width_floors=dict(
                             getattr(config, 'netclass_width_floors', None) or {}),
                         # #658: same layer economics as the GUI leg above.
@@ -8613,6 +8650,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         _orc, results_data, pcb_data, all_swap_segments,
                         all_swap_vias, '(plane finalize oracle)',
                         'Plane finalize oracle (GUI)')
+                _PLANE_CUT['oracle_links'] = (
+                    _PLANE_CUT.get('oracle_links', 0)
+                    + int(_orc.get('links_routed') or 0))
                 try:
                     import json as _json9
                     print('JSON_ORACLE: ' + _json9.dumps(
@@ -10868,6 +10908,90 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         return successful, failed, total_time, results_data
     return successful, failed, total_time
 
+def _plane_cut_count(rec) -> int:
+    return int(rec.get('region_joins', 0) or 0) + int(rec.get('oracle_links', 0) or 0)
+
+
+def _retry_plane_cut(args, rc: int) -> int:
+    """#277: when this run's plane finalize had to join plane regions or
+    add oracle links, the run's own tracks cut a plane net that the run
+    routes. The MPS order then routed a net last that the earlier nets'
+    tracks had boxed in, and its detour cut the plane (V-Light: USB_CC2
+    looped around USB_CC1's and USB_DM's back-layer runs at the USB-C
+    socket). Route once more with the MPS rounds reversed, in a child
+    process into a temporary output, and keep that output when it connects
+    at least as many pad pairs, needs fewer plane repairs and exits 0 or as
+    this run did. Returns the exit code of the output that ships.
+
+    Off with KICAD_PLANE_CUT_RETRY=0, and for --ordering other than mps,
+    --mps-reverse-rounds, --preview, --skip-routing and an output that is
+    the input file."""
+    import subprocess
+    rec = dict(_PLANE_CUT)
+    print('JSON_PLANE_CUT: ' + json.dumps(dict(rec, exit=rc)))
+    cuts = _plane_cut_count(rec)
+    out = os.path.abspath(args.output_file) if args.output_file else ''
+    if (not cuts or os.environ.get('KICAD_PLANE_CUT_RETRY', '1') == '0'
+            or os.environ.get('KICAD_PLANE_CUT_RETRY_CHILD')
+            or getattr(args, 'mps_reverse_rounds', False)
+            or getattr(args, 'ordering', 'mps') != 'mps'
+            or getattr(args, 'preview', False)
+            or getattr(args, 'skip_routing', False)
+            or not out or not os.path.isfile(out)
+            or os.path.abspath(args.input_file) == out):
+        return rc
+    argv = list(sys.argv[1:])
+    idx = [i for i, a in enumerate(argv)
+           if not a.startswith('-') and os.path.abspath(a) == out]
+    if not idx or not out.endswith('.kicad_pcb'):
+        return rc
+    stem = out[:-len('.kicad_pcb')]
+    tmp_stem = stem + '.plane-cut-retry'
+    argv[idx[-1]] = tmp_stem + '.kicad_pcb'
+    argv.append('--mps-reverse-rounds')
+    print(f"\nPlane cut (#277): the plane finalize added "
+          f"{rec.get('region_joins', 0)} region join(s) and "
+          f"{rec.get('oracle_links', 0)} oracle link(s), so this run's tracks "
+          f"cut a plane. Routing again with the MPS rounds reversed "
+          f"(KICAD_PLANE_CUT_RETRY=0 turns this off)...", flush=True)
+    folder = os.path.dirname(out) or '.'
+    before = set(os.listdir(folder))
+    env = dict(os.environ, KICAD_PLANE_CUT_RETRY_CHILD='1')
+    proc = subprocess.run([sys.executable, os.path.abspath(__file__)] + argv,
+                          env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True)
+    child = None
+    for line in proc.stdout.splitlines():
+        print(f"  [retry] {line}")
+        if line.startswith('JSON_PLANE_CUT: '):
+            try:
+                child = json.loads(line[len('JSON_PLANE_CUT: '):])
+            except ValueError:
+                child = None
+    made = sorted(n for n in set(os.listdir(folder)) - before
+                  if n.startswith(os.path.basename(tmp_stem) + '.'))
+    pp, cpp = rec.get('pad_pairs') or [0, 0], (child or {}).get('pad_pairs') or [0, 0]
+    better = (child is not None and proc.returncode in (0, rc)
+              and _plane_cut_count(child) < cuts and cpp[0] >= pp[0]
+              and os.path.isfile(tmp_stem + '.kicad_pcb'))
+    for name in made:
+        src = os.path.join(folder, name)
+        if better:
+            os.replace(src, stem + name[len(os.path.basename(tmp_stem)):])
+        else:
+            os.remove(src)
+    if better:
+        print(f"Plane cut (#277): kept the reversed order: "
+              f"{_plane_cut_count(child)} plane repair(s) instead of {cuts}, "
+              f"{cpp[0]}/{cpp[1]} pad pairs connected (was {pp[0]}/{pp[1]}).")
+        return proc.returncode
+    print(f"Plane cut (#277): kept the first order; the reversed order "
+          + (f"needed {_plane_cut_count(child)} plane repair(s), connected "
+             f"{cpp[0]}/{cpp[1]} pad pairs and exited {proc.returncode}."
+             if child is not None else f"exited {proc.returncode} without a record."))
+    return rc
+
+
 if __name__ == "__main__":
     import argparse
     # Windows consoles default to cp1252, which can't encode the non-ASCII glyphs
@@ -12155,6 +12279,8 @@ For differential pair routing, use route_diff.py:
     # printed the Design rules line, so only the exit is decided here.
     from fab_tiers import finish_design_rules
     _rc857 = finish_design_rules(args, 0, print_line=False)
+    _rc857 = _retry_plane_cut(args, _rc857)
     if _rc857:
         sys.exit(_rc857)
+
 
