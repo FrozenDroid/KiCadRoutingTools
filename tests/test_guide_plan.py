@@ -84,12 +84,12 @@ def test_malformed_plan_says_why(doc, why):
 
 # --- geometry ----------------------------------------------------------------
 
-def _min_gap(a, b):
+def _min_gap(a, b, ra=RULE, rb=RULE):
     """Edge-to-edge distance between two nets' copper (tracks and vias)."""
     pieces = []
-    for nc in (a, b):
-        p = [(s[0], s[1], s[2], s[3], s[4], RULE.width / 2) for s in nc.segments]
-        p += [(x, y, x, y, '*', RULE.via_size / 2) for (x, y) in nc.vias]
+    for nc, r in ((a, ra), (b, rb)):
+        p = [(s[0], s[1], s[2], s[3], s[4], r.width / 2) for s in nc.segments]
+        p += [(x, y, x, y, '*', r.via_size / 2) for (x, y) in nc.vias]
         pieces.append(p)
     best = float('inf')
     for (x1, y1, x2, y2, l1, r1) in pieces[0]:
@@ -149,6 +149,15 @@ def test_layer_change_keeps_every_net_clear_in_a_wide_bundle(n):
     for i, a in enumerate(nets):
         for b in nets[i + 1:]:
             assert _min_gap(c[a], c[b]) >= RULE.clearance, (a, b)
+
+
+def test_layer_change_keeps_two_nets_of_different_sizes_clear():
+    wide = NetRule(width=0.3, clearance=0.15, via_size=0.4, via_drill=0.2)
+    big_via = NetRule(width=0.1, clearance=0.15, via_size=0.8, via_drill=0.4)
+    g = _guide(["A", "B"], [{"layer": "B.Cu", "points": [[0, 0], [6, 0]]},
+                            {"layer": "F.Cu", "points": [[12, 0]]}])
+    c = guide_copper(g, {"A": wide, "B": big_via})
+    assert _min_gap(c["A"], c["B"], wide, big_via) >= 0.15
 
 
 @pytest.mark.parametrize("stretches, why", [

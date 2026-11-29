@@ -283,7 +283,17 @@ def fanout_length(rules: List[NetRule]) -> float:
 def fanout_straight(rules: List[NetRule]) -> float:
     """Length of the straight run at via pitch before each via of a layer
     change: a neighbour's via then never comes within clearance of a track
-    that is still fanning out."""
+    that is still fanning out. Two nets fan out away from each other; they
+    need none when each one's track, before it bends, clears the other's via."""
+    if len(rules) == 1:
+        return 0.0
+    if len(rules) == 2:
+        (ta, tb), (va, vb) = lateral_offsets(rules)
+        a, b = rules
+        clr = max(a.clearance, b.clearance)
+        if ta - vb >= a.width / 2 + b.via_size / 2 + clr and \
+                va - tb >= a.via_size / 2 + b.width / 2 + clr:
+            return 0.0
     return max(r.via_size / 2 + r.clearance for r in rules) + max(
         r.width / 2 for r in rules) + PITCH_MARGIN
 
