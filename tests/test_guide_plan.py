@@ -3,7 +3,8 @@
 
   - PLAN FILE: the documented shape loads; a malformed plan names its problem.
   - GEOMETRY: the nets of a guide run side by side in the listed order at
-    track width plus clearance, chamfer each corner sharper than 45 degrees
+    the guide's pitch, by default track width plus clearance (a smaller
+    pitch is refused), chamfer each corner sharper than 45 degrees
     together, and at a layer change fan out at 45 degrees or less to a row of
     vias at via pitch. No two nets come within clearance of each other, for
     bundles of two to four nets. A layer change on a corner, a reversal and
@@ -13,11 +14,14 @@
     is not laid; the report gives the place.
   - AFTER THE ROUTE: guide copper the route leaves unused at an end is cut
     back to where the route meets it; route copper that led only to the
-    part cut away is cut back too.
+    part cut away is cut back too. A route that reaches a guide end from a
+    grid point is joined to it as one track, its right angle chamfered.
   - END TO END (integration): route.py lays a two-net guide with a layer
     change on kicad_files/flat_hierarchy, both nets follow it and connect,
     and the --json-out document reports it; a guide over another net's pad
-    is reported blocked and its net routes without it.
+    is reported blocked and its net routes without it; a guide off the route
+    is taken out; a guide that leaves its nets open on a small board is
+    dropped by a second route, which ships.
 
     python3 tests/test_guide_plan.py          # needs the built grid_router
 """
@@ -290,6 +294,35 @@ def test_route_meets_a_guide_end_as_one_chamfered_track():
     assert abs(abs(dx) - abs(dy)) < 1e-6                     # 45 degrees
     assert rest["start"][0] == pytest.approx(2.85) and rest["end"] == (2.85, 48.15)
     assert moved["N"].segments == [(6, 47.0505) + g["end"] + ("B.Cu",)]
+
+
+def _side_step_board(locked=False):
+    # the guide runs north to its end at (7.176, 41.438); the route comes east
+    # along the grid line y = 41.45 to (7.2, 41.45) and steps to the end
+    seg = lambda x1, y1, x2, y2, **kw: Segment(start_x=x1, start_y=y1, end_x=x2, end_y=y2,
+                                               width=0.15, layer="B.Cu", net_id=1, **kw)
+    guide = seg(7.176, 44.9, 7.176, 41.438)
+    step, east = seg(7.176, 41.438, 7.2, 41.45), seg(9.0, 41.45, 7.2, 41.45, locked=locked)
+    pcb = SimpleNamespace(nets={1: SimpleNamespace(name="N")}, vias=[], footprints={},
+                          pads_by_net={}, zones=[], segments=[guide, step, east])
+    lay = LayResult(rows=[], copper={"N": NetCopper([(7.176, 44.9, 7.176, 41.438, "B.Cu")])},
+                    rules={"N": NetRule(0.15, 0.15, 0.6, 0.3)})
+    return pcb, lay
+
+
+def test_route_beside_a_guide_end_is_joined_without_a_jog():
+    pcb, lay = _side_step_board()
+    rm, add, moved, n_step, n_chamfer = tidy_guide_ends(pcb, lay)
+    assert (n_step, n_chamfer) == (1, 1) and len(rm) == 3
+    (g, diag, rest) = add
+    assert g["start"] == (7.176, 44.9) and g["end"][0] == pytest.approx(7.176)
+    assert diag["start"] == g["end"] and diag["end"] == rest["start"]
+    assert rest["start"][1] == pytest.approx(41.45) and rest["end"] == (9.0, 41.45)
+
+
+def test_end_join_leaves_locked_route_copper_alone():
+    pcb, lay = _side_step_board(locked=True)
+    assert tidy_guide_ends(pcb, lay)[:2] == ([], [])
 
 
 def test_dead_route_end_is_cut_back_to_a_crossing_track():

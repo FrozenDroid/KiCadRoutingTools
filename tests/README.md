@@ -23,17 +23,17 @@ python3 test_fanout_and_route.py --all
 
 ## pytest-style tests
 
-A few newer tests, such as `test_guide_plan.py`, are written for pytest
-(`def test_*`); `run_all.py` still runs each one as a script, in full. A test
-that routes a real board carries `@pytest.mark.integration`. The quick run
-skips those:
+`test_guide_plan.py` is written for pytest (`def test_*`); `run_all.py`
+still runs it as a script, in full. Its tests that route a board carry
+`@pytest.mark.integration`. The quick run skips those (`--fast`, from
+`conftest.py`, does the same):
 
 ```bash
 python3 -m pytest -q -m "not integration" tests/test_guide_plan.py   # under 1 s
 python3 -m pytest -q tests/test_guide_plan.py                        # all, about 20 s
 ```
 
-Without pytest installed, such a file prints `SKIP:` and exits 77.
+Without pytest installed, the file prints `SKIP:` and exits 77.
 
 ## Running the WHOLE suite
 

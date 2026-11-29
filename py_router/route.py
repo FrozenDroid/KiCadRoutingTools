@@ -11194,7 +11194,8 @@ def _stage_guide_plan(args, pcb_data, net_names, net_clearances,
                       tw_explicit, vs_explicit) -> dict:
     """--guide-plan: decide which nets' guide copper can be laid and write it
     into a staged copy of the input board, which batch_route then routes.
-    Returns {'staged': path or None, 'lay': LayResult, 'run_nets': names}.
+    Returns {'staged': path or None, 'lay': LayResult, 'run_nets': names,
+    'clearances': {net name: clearance}}.
     A plan that cannot be read stops the run (exit 2)."""
     import atexit
     import fnmatch
@@ -11310,7 +11311,8 @@ def _guide_open_nets(board, net_names) -> set:
 def _finish_guide_plan(args, rc: int, stage: dict) -> int:
     """--guide-plan, after the route: grade each laid net on the written board
     (guide_plan.check_followed), after cutting back guide copper the route
-    left unused at an end (guide_plan.trim_loose_ends). When a guided net
+    left unused at an end (guide_plan.trim_loose_ends) and joining the route
+    to the guide ends (guide_plan.tidy_guide_ends). When a guided net
     ends open, or its guide copper is not joined to its pads, route once more
     without those nets' guides (a child run with --guide-plan-skip) and ship
     the child's board when it leaves at most as many of this run's nets open
@@ -11359,11 +11361,14 @@ def _finish_guide_plan(args, rc: int, stage: dict) -> int:
             left[net] = NetCopper(segments=on, vias=vias if on else [])
             trimmed[net] = round(trimmed[net] + gone, 3)
         lay.copper.update(left)
-    # the route meets each guide end as one octolinear track
+    # the route meets each guide end as one track
     from guide_plan import tidy_guide_ends
     ids = {n.name: nid for nid, n in board.nets.items()}
+    src_keys = {_copper_key(c) for c in (lambda b: list(b.segments) + list(b.vias))(
+        parse_kicad_pcb(args.input_file))}
     t_rm, t_add, moved, n_back, n_cham = tidy_guide_ends(
-        board, lay, {ids[n]: c for n, c in stage['clearances'].items() if n in ids})
+        board, lay, {ids[n]: c for n, c in stage['clearances'].items() if n in ids},
+        keep=lambda c: _copper_key(c) in src_keys)
     if t_rm or t_add:
         from kicad_writer import add_tracks_and_vias_to_pcb
         names = {nid: n.name for nid, n in board.nets.items()}
@@ -11371,7 +11376,7 @@ def _finish_guide_plan(args, rc: int, stage: dict) -> int:
         add_tracks_and_vias_to_pcb(out, out, t_add, [], net_id_to_name=names)
         lay.copper.update(moved)
         print(f"Guide plan: joined the route to the guide ends: took out {n_back} "
-              f"back-step(s) to an end, chamfered {n_cham} corner(s)")
+              f"step(s) to an end, chamfered {n_cham} corner(s)")
         board = parse_kicad_pcb(out)
     if trimmed or t_rm or t_add:
         if getattr(args, 'write_fill', False):

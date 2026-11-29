@@ -1184,19 +1184,24 @@ def dead_route_ends(pcb, nets, rm_segs, rm_vias, add, keep=lambda item: False):
     return out_s, out_v, out_add, drop_add
 
 
-def tidy_guide_ends(pcb, lay: LayResult, net_clearances=None):
-    """Join the route to each end of the guide copper as one octolinear
-    track. The router reaches a guide end from a grid point; where that point
-    lies on the guide's last segment, it adds a short back-step to the end.
-    The back-step goes, the guide ends at that point instead, and a right
-    angle that the route then makes with the guide end gets a 45-degree
-    chamfer, as long as the chamfer keeps its clearance. Returns (segments of
-    `pcb` to remove, tracks to add as kicad_writer dicts, {net: NetCopper with
-    the ends moved}, how many back-steps went, how many corners were
-    chamfered)."""
+def tidy_guide_ends(pcb, lay: LayResult, net_clearances=None, keep=lambda item: False):
+    """Join the route to each end of the guide copper as one track. The
+    router reaches a guide end from a grid point; where that point lies
+    within the guide's last segment's copper, at most 0.15 mm from the end
+    (before or past it), it adds a short step to the end. Where the route's
+    next track runs through the point level with it on the guide, the step
+    goes, the guide ends there instead, and the route starts there. A
+    turn of 46 to 90 degrees that the route then makes at the guide end gets
+    a chamfer, cut back the same length on both sides, as long as it keeps
+    its clearance. Route copper that `keep` accepts (input copper) or that is
+    immutable (kicad_parser.is_immutable_copper) is left alone. Returns
+    (segments of `pcb` to remove, tracks to add as kicad_writer dicts, {net:
+    NetCopper with the ends moved}, how many steps went, how many corners
+    were chamfered)."""
     from geometry_utils import point_to_segment_distance
     from check_drc import segment_to_pad_copper_distance
     from pcb_modification import _connector_clear
+    from kicad_parser import is_immutable_copper
     from types import SimpleNamespace
     net_clearances = net_clearances or {}
     name_to_id = {n.name: nid for nid, n in pcb.nets.items()}
@@ -1267,18 +1272,26 @@ def tidy_guide_ends(pcb, lay: LayResult, net_clearances=None):
             if len(at_end) == 1 and plain(end):
                 q = far_end(at_end[0], end)
                 d = (q[0] - x1) * u[0] + (q[1] - y1) * u[1]
-                if point_to_segment_distance(q[0], q[1], x1, y1, x2, y2) < tol \
-                        and math.dist(q, end) <= 0.15 and d > 2 * tol:
+                side = abs((q[0] - x1) * u[1] - (q[1] - y1) * u[0])
+                if side <= g.width / 2 and math.dist(q, end) <= 0.15 and d > 2 * tol:
                     at_q = [s for s in others if s is not at_end[0] and any(at(s, q))]
+                    p = (x1 + u[0] * d, y1 + u[1] * d)        # level with q, on the guide
                     if len(at_q) == 1 and plain(q):
-                        gone = [at_end[0]]
-                        vtx = (x1 + u[0] * d, y1 + u[1] * d)   # q, on the guide line
-                        r2 = (at_q[0], q)
+                        o = far_end(at_q[0], q)
+                        Lo = math.dist(q, o)
+                        # the route may start at p only along its own line
+                        if Lo > 4 * tol and abs((p[0] - q[0]) * (o[1] - q[1])
+                                                - (p[1] - q[1]) * (o[0] - q[0])) / Lo < tol:
+                            gone = [at_end[0]]
+                            vtx = p
+                            r2 = (at_q[0], q)
                 if r2 is None:
                     r2 = (at_end[0], end)
             if r2 is None:
                 continue
             rs, rfrom = r2
+            if any(keep(s) or is_immutable_copper(s) for s in [rs] + gone):
+                continue
             rto = far_end(rs, rfrom)
             Lr = math.dist(vtx, rto)
             Lg = math.dist(inner, vtx)

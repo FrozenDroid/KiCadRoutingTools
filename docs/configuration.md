@@ -1158,8 +1158,9 @@ guide out (`blocked`, with the place), and the net routes normally. The laid cop
 in place for the run: no pass moves it to another layer, rips it or re-bends it. After the
 route, guide copper the route leaves unused at an end is cut back to where the route meets
 it, together with route copper that led only to the part cut away. Where the route meets a
-guide end, it is joined as one track: a short back-step from a routing-grid point to the end
-goes, and a right angle there gets a 45-degree chamfer where that keeps clearance. Each net
+guide end from a routing-grid point, the short step from that point to the end goes, and the
+route starts level with it. A turn of up to 90 degrees there gets a chamfer where that keeps
+clearance. Each net
 is then graded on the written board:
 
 | Status | Meaning |
@@ -1176,7 +1177,8 @@ When a guided net ends `open` or `unconnected`, `route.py` routes once more with
 nets' guides. It ships that second board when it leaves at most as many of the run's nets
 open as the first. `--json-out` carries the rows under `guide_plan` (after a shipped second
 run, the first run's rows are under `guide_plan.first_run`), and the console prints
-`JSON_GUIDE_PLAN`. With `--write-fill`, the zones are filled again after the cut-back.
+`JSON_GUIDE_PLAN`. With `--write-fill`, the zones are filled again after the cut-back and the
+join.
 Tested by `tests/test_guide_plan.py`.
 
 ### Keepout Zone Options
