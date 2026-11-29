@@ -21,8 +21,9 @@ _PRUNE_CONN_VERIFY = os.environ.get('PRUNE_CONN_VERIFY')
 
 
 def _locked(item) -> bool:
-    """KiCad `(locked yes)` copper (#521), or copper a `sense:` group holds
-    (#1279, kicad_parser.is_immutable_copper). Every subtractive or rewriting
+    """KiCad `(locked yes)` copper (#521), copper a `sense:` group holds
+    (#1279), or --guide-plan's guide copper (kicad_parser.hold_copper); see
+    kicad_parser.is_immutable_copper. Every subtractive or rewriting
     cleanup pass treats it exactly as it treats input copper under
     keep_input_copper -- it anchors the models but is never removed, split,
     moved or re-bent -- whether or not keep_input_copper is set (#1261).

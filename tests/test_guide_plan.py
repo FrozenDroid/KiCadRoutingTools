@@ -4,12 +4,16 @@
   - PLAN FILE: the documented shape loads; a malformed plan names its problem.
   - GEOMETRY: the nets of a guide run side by side in the listed order at
     track width plus clearance, chamfer each corner sharper than 45 degrees
-    together, and at a layer change fan out at 45 degrees to a row of vias at
-    via pitch. No two nets come within clearance of each other.
+    together, and at a layer change fan out at 45 degrees or less to a row of
+    vias at via pitch. No two nets come within clearance of each other, for
+    bundles of two to four nets. A layer change on a corner, a reversal and
+    a piece too short for its corners are refused.
+  - HOLD: guide copper stays held after the writer's 6-decimal round trip.
   - CLEARANCE: guide copper over another net's pad, or past the board edge,
     is not laid; the report gives the place.
   - AFTER THE ROUTE: guide copper the route leaves unused at an end is cut
-    back to where the route meets it.
+    back to where the route meets it; route copper that led only to the
+    part cut away is cut back too.
   - END TO END (integration): route.py lays a two-net guide with a layer
     change on kicad_files/flat_hierarchy, both nets follow it and connect,
     and the --json-out document reports it; a guide over another net's pad
@@ -33,9 +37,10 @@ sys.path.insert(0, os.path.join(ROOT, "rust_router"))
 sys.path.insert(0, os.path.join(ROOT, "py_router"))
 from geometry_utils import segment_to_segment_distance  # noqa: E402
 from guide_plan import (GuideGeometryError, GuidePlanError, NetRule,  # noqa: E402
-                        check_followed, guide_copper, lay_guides,
+                        check_followed, dead_route_ends, guide_copper, lay_guides,
                         parse_guide_plan, trim_loose_ends, LayResult, NetCopper)
-from kicad_parser import Segment, parse_kicad_pcb  # noqa: E402
+from kicad_parser import (Segment, hold_copper, is_immutable_copper,  # noqa: E402
+                          parse_kicad_pcb)
 
 BOARD = os.path.join(ROOT, "kicad_files", "flat_hierarchy.kicad_pcb")
 RULE = NetRule(width=0.25, clearance=0.2, via_size=0.6, via_drill=0.3)
@@ -133,6 +138,40 @@ def test_layer_change_fans_out_to_a_via_row():
             dx, dy = abs(s[2] - s[0]), abs(s[3] - s[1])
             assert dy <= dx + 1e-9                                 # fan-out at <= 45
     assert _min_gap(c["A"], c["B"]) >= RULE.clearance
+
+
+@pytest.mark.parametrize("n", [3, 4])
+def test_layer_change_keeps_every_net_clear_in_a_wide_bundle(n):
+    nets = "ABCD"[:n]
+    g = _guide(list(nets), [{"layer": "B.Cu", "points": [[0, 0], [6, 0]]},
+                            {"layer": "F.Cu", "points": [[12, 0]]}])
+    c = guide_copper(g, {k: RULE for k in nets})
+    for i, a in enumerate(nets):
+        for b in nets[i + 1:]:
+            assert _min_gap(c[a], c[b]) >= RULE.clearance, (a, b)
+
+
+@pytest.mark.parametrize("stretches, why", [
+    ([{"layer": "B.Cu", "points": [[0, 0], [6, 0]]},
+      {"layer": "F.Cu", "points": [[6, 6]]}], "sits on a corner"),
+    ([{"layer": "F.Cu", "points": [[0, 0], [5, 0], [2, 0]]}], "turns back"),
+    ([{"layer": "F.Cu", "points": [[0, 0], [5, 0], [5, 0.3], [10, 0.3]]}], "too short"),
+])
+def test_guide_that_cannot_carry_its_nets_is_refused(stretches, why):
+    g = _guide(list("ABCD"), stretches)
+    with pytest.raises(GuideGeometryError, match=why):
+        guide_copper(g, {k: RULE for k in "ABCD"})
+
+
+def test_held_copper_stays_held_after_the_writers_round_trip():
+    s = Segment(start_x=1.00005, start_y=2.0000149999, end_x=3.0, end_y=4.0,
+                width=0.25, layer="F.Cu", net_id=1)
+    hold_copper([s])
+    again = Segment(start_x=float(f"{s.start_x:.6f}"), start_y=float(f"{s.start_y:.6f}"),
+                    end_x=3.0, end_y=4.0, width=0.25, layer="F.Cu", net_id=1)
+    assert is_immutable_copper(again)
+    assert not is_immutable_copper(Segment(start_x=1.0, start_y=2.0, end_x=3.0, end_y=4.0,
+                                           width=0.25, layer="F.Cu", net_id=1))
 
 
 def test_layer_change_without_room_is_refused():
@@ -262,6 +301,7 @@ def test_guide_off_the_route_is_reported_unused_and_taken_out():
         pcb = parse_kicad_pcb(out)
         assert not [s for s in pcb.segments if abs(s.start_y - 82.5) < 0.3
                     and abs(s.end_y - 82.5) < 0.3]
+        assert dead_route_ends(pcb, nets, [], [], []) == ([], [], [])   # nothing dangles
         assert _connected(out, nets)
 
 

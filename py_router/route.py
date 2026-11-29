@@ -11199,35 +11199,55 @@ def _stage_guide_plan(args, pcb_data, net_names, net_clearances,
     import atexit
     import fnmatch
     import glob
-    from guide_plan import (GuidePlanError, NetRule, hold_guide_copper, lay_guides,
-                            load_guide_plan, staged_path_for, write_staged_board)
-    from list_nets import (net_track_width_map_by_id, read_design_rules,
-                           resolve_net_class)
+    from guide_plan import (GuideGeometryError, GuidePlanError, NetRule,
+                            hold_guide_copper, lay_guides, load_guide_plan,
+                            staged_path_for, write_staged_board)
+    from design_rules import DesignRules
     from fix_kicad_drc_settings import effective_board_edge_clearance
     try:
         guides = load_guide_plan(args.guide_plan)
     except GuidePlanError as e:
         print(f"route.py: error: --guide-plan: {e}", file=sys.stderr)
         sys.exit(2)
-    names = {nid: n.name for nid, n in pcb_data.nets.items()}
-    name_to_id = {n: nid for nid, n in names.items()}
-    dr = read_design_rules(args.input_file)
-    widths = {} if tw_explicit else net_track_width_map_by_id(
-        args.input_file, names, design_rules=dr)
-    classes = dr.get('classes') or {}
+    name_to_id = {n.name: nid for nid, n in pcb_data.nets.items()}
     clearances = net_clearances or {}
+    cu = [l for l in (getattr(pcb_data.board_info, 'copper_layers', None) or args.layers)
+          if str(l).endswith('.Cu')]
+    # the sizes batch_route draws the net at (#530, #1676)
+    rules = DesignRules.from_project(pcb_data, args.input_file, copper_layers=cu)
 
     def rule_of(net):
         nid = name_to_id[net]
-        if vs_explicit:
-            vs, vd = args.via_size, args.via_drill
+        if args.impedance is not None:
+            raise GuideGeometryError("--impedance sets track widths per layer; "
+                                     "guides take one width per net")
+        if tw_explicit:
+            per_layer = {l: rules.clamp_track_width(nid, l, args.track_width) for l in cu}
+            width = args.track_width
         else:
-            cls = classes.get(resolve_net_class(net, dr)) or {}
-            vs = cls.get('via_diameter') or args.via_size
-            vd = cls.get('via_drill') or args.via_drill
-        return NetRule(width=widths.get(nid, args.track_width),
-                       clearance=clearances.get(nid, args.clearance),
+            w_all, per_layer = rules.track_draw_widths(nid, cu)
+            width = w_all if w_all is not None else args.track_width
+        if per_layer and any(abs(w - width) > 1e-9 for w in per_layer.values()):
+            raise GuideGeometryError(f"{net} has a different track width per layer; "
+                                     f"guides take one width per net")
+        vs, vd = args.via_size, args.via_drill
+        if not vs_explicit:
+            vs = rules.draw_size('via_diameter', nid, default=None) or vs
+            vd = rules.draw_size('hole_size', nid, default=None) or vd
+            vs, vd = rules.via_meeting_rules(vs, vd, nid)
+        return NetRule(width=width, clearance=clearances.get(nid, args.clearance),
                        via_size=vs, via_drill=vd)
+
+    try:
+        from net_keepouts import (derive_area_keepouts, derive_layer_bans,
+                                  derive_mating_keepouts, derive_part_clearance_keepouts)
+        keepouts = (derive_area_keepouts(rules, pcb_data) + derive_layer_bans(rules, pcb_data)
+                    + derive_part_clearance_keepouts(rules, pcb_data)
+                    + derive_mating_keepouts(pcb_data))
+    except Exception as e:                                      # noqa: BLE001
+        print(f"Guide plan: net-filtered keep-outs not derived ({e}); "
+              f"only the board's rule areas are checked")
+        keepouts = []
 
     power = [pat for pat in (args.power_nets or [])]
     run_nets = {n for n in net_names
@@ -11238,10 +11258,11 @@ def _stage_guide_plan(args, pcb_data, net_names, net_clearances,
         rule_of=rule_of, net_clearances=clearances,
         edge_clearance=effective_board_edge_clearance(
             args.input_file, args.board_edge_clearance or 0.0),
-        hole_to_hole=args.hole_to_hole_clearance or 0.0, skip_nets=skip)
+        hole_to_hole=args.hole_to_hole_clearance or 0.0, skip_nets=skip,
+        net_keepouts=keepouts)
     for r in lay.rows:
         if r['status'] == 'not_routed' and r['net'] in net_names:
-            r['detail'] = "a --power-nets net is routed at its power width, without a guide"
+            r['detail'] = "a --power-nets net routes without a guide"
         print(f"Guide plan: {r['guide']} / {r['net']}: {r['status']} -- {r['detail']}"
               + (f" at ({r['at'][0]}, {r['at'][1]})" if 'at' in r else ''))
     stage = {'staged': None, 'lay': lay, 'run_nets': set(net_names)}
@@ -11288,10 +11309,13 @@ def _finish_guide_plan(args, rc: int, stage: dict) -> int:
     left unused at an end (guide_plan.trim_loose_ends). When a guided net
     ends open, or its guide copper is not joined to its pads, route once more
     without those nets' guides (a child run with --guide-plan-skip) and ship
-    the child's board when it leaves no more of this run's nets open. Prints
-    JSON_GUIDE_PLAN and adds `guide_plan` to the --json-out document.
+    the child's board when it leaves at most as many of this run's nets open
+    as this run did. Prints JSON_GUIDE_PLAN and adds `guide_plan` to the
+    --json-out document (the shipped child's, with this run's record under
+    `guide_plan.first_run`).
     Returns the exit code of the board that ships."""
-    from guide_plan import check_followed, trim_loose_ends
+    from guide_plan import check_followed, dead_route_ends, trim_loose_ends
+    from kicad_parser import _copper_key
     out = os.path.abspath(args.output_file) if args.output_file else ''
     if not out or not os.path.isfile(out):
         return rc
@@ -11299,16 +11323,37 @@ def _finish_guide_plan(args, rc: int, stage: dict) -> int:
     board = parse_kicad_pcb(out)
     rm_segs, rm_vias, add, trimmed, left = trim_loose_ends(board, lay)
     if trimmed:
-        # guide copper the route leaves unused at an end is a dangling track
+        # guide copper the route leaves unused at an end is a dangling track,
+        # and so is route copper that led only to a part cut away
         from kicad_writer import add_tracks_and_vias_to_pcb
+        src = parse_kicad_pcb(args.input_file)
+        input_keys = {_copper_key(c) for c in list(src.segments) + list(src.vias)}
+        dead_s, dead_v, short = dead_route_ends(board, trimmed, rm_segs, rm_vias, add,
+                                                keep=lambda c: _copper_key(c) in input_keys)
+        add = add + short
         names = {nid: n.name for nid, n in board.nets.items()}
-        _strip_written_copper(out, rm_segs, rm_vias, names)
+        _strip_written_copper(out, rm_segs + dead_s, rm_vias + dead_v, names)
         if add:
             add_tracks_and_vias_to_pcb(out, out, add, [], net_id_to_name=names)
         print("Guide plan: cut back unused guide copper: "
-              + ", ".join(f"{n} {mm} mm" for n, mm in sorted(trimmed.items())))
+              + ", ".join(f"{n} {mm} mm" for n, mm in sorted(trimmed.items()))
+              + (f"; cut back {len(dead_s)} track(s) and took out {len(dead_v)} "
+                 f"via(s) of the route that led only to it" if dead_s or dead_v else ''))
         lay.copper.update(left)
         board = parse_kicad_pcb(out)
+        if getattr(args, 'write_fill', False):
+            # the fill was written around the copper just taken out
+            try:
+                from kicad_exact_fill import write_filled_board
+                _fst = write_filled_board(out, out, verbose=False,
+                                          project_from=args.input_file,
+                                          baseline_file=args.input_file)
+                if not _fst.ok:
+                    print(f"  (--write-fill after the guide cut-back did not run: "
+                          f"{_fst.reason}; refill the board before use)")
+            except Exception as _e:                              # noqa: BLE001
+                print(f"  (--write-fill after the guide cut-back skipped: {_e})")
+            board = parse_kicad_pcb(out)
     rows = check_followed(board, lay, trimmed)
     record = {'plan': os.path.abspath(args.guide_plan), 'nets': rows}
     bad = sorted(r['net'] for r in rows if r['status'] in ('open', 'unconnected'))
@@ -11323,6 +11368,18 @@ def _finish_guide_plan(args, rc: int, stage: dict) -> int:
         if record['retry'].get('kept'):
             print(f"Guide plan: shipped the run without the guides of "
                   f"{', '.join(bad)}; its own report is in its --json-out.")
+            print('JSON_GUIDE_PLAN: ' + json.dumps(record), flush=True)
+            json_out = getattr(args, 'json_out', None)
+            if json_out and os.path.isfile(json_out):
+                try:
+                    with open(json_out, encoding='utf-8') as fh:
+                        doc = json.load(fh)
+                    doc.setdefault('guide_plan', {})['first_run'] = record
+                    with open(json_out, 'w', encoding='utf-8') as fh:
+                        json.dump(doc, fh, indent=2)
+                except (OSError, ValueError) as e:
+                    print(f"  WARNING: could not add the first run's guide_plan to "
+                          f"--json-out {json_out}: {e}")
             return record['retry']['exit']
     for r in rows:
         print(f"Guide plan: {r['guide']} / {r['net']}: {r['status']} -- {r['detail']}")

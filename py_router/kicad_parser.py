@@ -848,11 +848,14 @@ _HELD_COPPER_KEYS: set = set()
 
 
 def _copper_key(item):
+    # the writer stores 6 decimals: key on those, so the raw value and its
+    # re-parse give the same key
+    def k(v):
+        return f"{round(v, 6) + 0.0:.6f}"   # + 0.0: no "-0.000000"
     if hasattr(item, 'start_x'):
-        a = (round(item.start_x * 1e4), round(item.start_y * 1e4))
-        b = (round(item.end_x * 1e4), round(item.end_y * 1e4))
+        a, b = (k(item.start_x), k(item.start_y)), (k(item.end_x), k(item.end_y))
         return ('s', item.layer) + (a + b if a <= b else b + a)
-    return ('v', round(item.x * 1e4), round(item.y * 1e4))
+    return ('v', k(item.x), k(item.y))
 
 
 def hold_copper(items) -> int:

@@ -1120,8 +1120,8 @@ Notes:
 lists its nets in order and a path of stretches, each on one copper layer, with waypoints in
 mm. The nets run side by side in that order at the smallest legal pitch (half of each track
 width plus the larger net-class clearance), every corner sharper than 45 degrees gets a
-chamfer on every net, and where two stretches meet on different layers the nets fan out at
-45 degrees to a row of vias. The router then connects each net's pads to its guide copper by
+chamfer on every net, and where two stretches meet on different layers the nets fan out
+(at 45 degrees or less) to a row of vias. The router then connects each net's pads to its guide copper by
 normal routing, smoothing and chamfers included. Supported by `route.py` only.
 
 ```json
@@ -1138,32 +1138,40 @@ normal routing, smoothing and chamfers included. Supported by `route.py` only.
   ends, so it lists only the points after that junction.
 - The nets are listed from left to right as seen walking the guide from its first point
   to its last on the board viewed from the top.
-- A layer change needs a straight run on both sides for the fan-out; a guide whose
-  centreline cannot carry its nets is reported `invalid`.
+- A layer change must sit on a straight piece of the guide, with room for the fan-out on
+  both sides. A guide whose centreline cannot carry its nets (a layer change on a corner,
+  a piece too short for its corners, a reversal) is reported `invalid`.
 - To bring an inner-layer bundle to pads on an outer layer, end it with a short stretch on
   the outer layer: the vias then stand in a row at the junction.
 - A net follows one guide. A `--power-nets` net, or a net outside `--nets`, is not laid.
+  Guide copper takes each net's track width and via size from the board's net classes and
+  `.kicad_dru` rules, or from `--track-width` / `--via-size`. A net with different widths
+  per layer, or a run with `--impedance`, gets no guide.
 
 Each net's guide copper is checked against the board before it is laid: another net's
 copper, pad or drill within clearance, a keep-out, or the board edge leaves that net's
 guide out (`blocked`, with the place), and the net routes normally. The laid copper is held
 in place for the run: no pass moves it to another layer, rips it or re-bends it. After the
 route, guide copper the route leaves unused at an end is cut back to where the route meets
-it, and each net is graded on the written board:
+it, together with route copper that led only to the part cut away. Each net is then graded
+on the written board:
 
 | Status | Meaning |
 |--------|---------|
-| `followed` | the guide copper carries the net's route from end to end |
+| `followed` | the route runs along the guide copper that is left (`trimmed_mm` gives how much was cut back) |
 | `dangling` | an end of the guide copper still leads nowhere |
-| `unused` | the route connects the net without the guide, so its copper was taken out |
+| `unused` | the route connects the net without the guide, so its copper was taken out; a guide via the route passes through stays |
 | `open` / `unconnected` | the net's pads are not all joined, or the guide copper is apart from them |
 | `removed` | guide copper is missing from the written board |
 | `blocked` / `invalid` / `not_routed` | the guide was not laid (see above) |
+| `dropped` | the first run left the net open with its guide, so the shipped run routed it without |
 
 When a guided net ends `open` or `unconnected`, `route.py` routes once more without those
-nets' guides and ships that board when it leaves no more nets open. `--json-out` carries the
-rows under `guide_plan`, and the console prints `JSON_GUIDE_PLAN`. Tested by
-`tests/test_guide_plan.py`.
+nets' guides. It ships that second board when it leaves at most as many of the run's nets
+open as the first. `--json-out` carries the rows under `guide_plan` (after a shipped second
+run, the first run's rows are under `guide_plan.first_run`), and the console prints
+`JSON_GUIDE_PLAN`. With `--write-fill`, the zones are filled again after the cut-back.
+Tested by `tests/test_guide_plan.py`.
 
 ### Keepout Zone Options
 
