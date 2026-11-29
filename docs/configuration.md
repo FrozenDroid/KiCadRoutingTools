@@ -1158,8 +1158,9 @@ guide out (`blocked`, with the place), and the net routes normally. The laid cop
 in place for the run: no pass moves it to another layer, rips it or re-bends it. After the
 route, guide copper the route leaves unused at an end is cut back to where the route meets
 it, together with route copper that led only to the part cut away. Where the route meets a
-guide end from a routing-grid point, the short step from that point to the end goes, and the
-route starts level with it. A turn of up to 90 degrees there gets a chamfer where that keeps
+guide end from a routing-grid point, the short step from that point to the end goes when the
+route's next track runs through the point level with it on the guide; the route then starts
+there. A turn of up to 90 degrees there gets a chamfer where that keeps
 clearance. Each net
 is then graded on the written board:
 

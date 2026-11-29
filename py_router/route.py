@@ -11327,13 +11327,13 @@ def _finish_guide_plan(args, rc: int, stage: dict) -> int:
         return rc
     lay = stage['lay']
     board = parse_kicad_pcb(out)
+    src = parse_kicad_pcb(args.input_file)
+    input_keys = {_copper_key(c) for c in list(src.segments) + list(src.vias)}
     rm_segs, rm_vias, add, trimmed, left = trim_loose_ends(board, lay)
     if trimmed:
         # guide copper the route leaves unused at an end is a dangling track,
         # and so is route copper that led only to a part cut away
         from kicad_writer import add_tracks_and_vias_to_pcb
-        src = parse_kicad_pcb(args.input_file)
-        input_keys = {_copper_key(c) for c in list(src.segments) + list(src.vias)}
         dead_s, dead_v, short, drop = dead_route_ends(
             board, trimmed, rm_segs, rm_vias, add,
             keep=lambda c: _copper_key(c) in input_keys)
@@ -11364,11 +11364,9 @@ def _finish_guide_plan(args, rc: int, stage: dict) -> int:
     # the route meets each guide end as one track
     from guide_plan import tidy_guide_ends
     ids = {n.name: nid for nid, n in board.nets.items()}
-    src_keys = {_copper_key(c) for c in (lambda b: list(b.segments) + list(b.vias))(
-        parse_kicad_pcb(args.input_file))}
     t_rm, t_add, moved, n_back, n_cham = tidy_guide_ends(
         board, lay, {ids[n]: c for n, c in stage['clearances'].items() if n in ids},
-        keep=lambda c: _copper_key(c) in src_keys)
+        keep=lambda c: _copper_key(c) in input_keys)
     if t_rm or t_add:
         from kicad_writer import add_tracks_and_vias_to_pcb
         names = {nid: n.name for nid, n in board.nets.items()}
