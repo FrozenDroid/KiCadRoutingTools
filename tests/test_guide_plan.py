@@ -7,7 +7,7 @@
     together, and at a layer change fan out at 45 degrees or less to a row of
     vias at via pitch. No two nets come within clearance of each other, for
     bundles of two to four nets. A layer change on a corner, a reversal and
-    a piece too short for its corners are refused.
+    a corner too tight for the bundle are refused.
   - HOLD: guide copper stays held after the writer's 6-decimal round trip.
   - CLEARANCE: guide copper over another net's pad, or past the board edge,
     is not laid; the report gives the place.
@@ -164,7 +164,7 @@ def test_layer_change_keeps_two_nets_of_different_sizes_clear():
     ([{"layer": "B.Cu", "points": [[0, 0], [6, 0]]},
       {"layer": "F.Cu", "points": [[6, 6]]}], "sits on a corner"),
     ([{"layer": "F.Cu", "points": [[0, 0], [5, 0], [2, 0]]}], "turns back"),
-    ([{"layer": "F.Cu", "points": [[0, 0], [5, 0], [5, 0.3], [10, 0.3]]}], "too short"),
+    ([{"layer": "F.Cu", "points": [[0, 0], [5, 0], [5, 0.3], [10, 0.3]]}], "too tight"),
 ])
 def test_guide_that_cannot_carry_its_nets_is_refused(stretches, why):
     g = _guide(list("ABCD"), stretches)

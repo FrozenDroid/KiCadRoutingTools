@@ -11342,8 +11342,21 @@ def _finish_guide_plan(args, rc: int, stage: dict) -> int:
               + ", ".join(f"{n} {mm} mm" for n, mm in sorted(trimmed.items()))
               + (f"; cut back {len(dead_s)} track(s) and took out {len(dead_v)} "
                  f"via(s) of the route that led only to it" if dead_s or dead_v else ''))
-        lay.copper.update(left)
         board = parse_kicad_pcb(out)
+        # guide copper that dead_route_ends took out with the route is cut too
+        import math
+        from guide_plan import NetCopper, _covering
+        ids = {n.name: nid for nid, n in board.nets.items()}
+        for net, nc in left.items():
+            segs = [s for s in board.segments if s.net_id == ids.get(net)]
+            on = [sg for sg in nc.segments if _covering(segs, *sg)]
+            gone = sum(math.dist(sg[:2], sg[2:4]) for sg in nc.segments if sg not in on)
+            vias = [p for p in nc.vias if any(
+                v.net_id == ids.get(net) and math.hypot(v.x - p[0], v.y - p[1]) < 0.002
+                for v in board.vias)]
+            left[net] = NetCopper(segments=on, vias=vias if on else [])
+            trimmed[net] = round(trimmed[net] + gone, 3)
+        lay.copper.update(left)
         if getattr(args, 'write_fill', False):
             # the fill was written around the copper just taken out
             try:
@@ -11372,7 +11385,8 @@ def _finish_guide_plan(args, rc: int, stage: dict) -> int:
             print(f"Guide plan: shipped the run without the guides of "
                   f"{', '.join(bad)}; its own report is in its --json-out.")
             # the shipped board's record, with this run's nested, as in --json-out
-            shipped = {'first_run': record}
+            shipped = dict(record['retry'].pop('shipped_guide_plan', None) or {},
+                           first_run=record)
             json_out = getattr(args, 'json_out', None)
             if json_out and os.path.isfile(json_out):
                 try:
@@ -11429,6 +11443,8 @@ def _guide_plan_retry(args, argv, out_idx, out, bad, board, run_nets) -> dict:
             argv[i + 1] = ','.join(sorted(set(argv[i + 1].split(',')) | set(bad)))
     if '--guide-plan-skip' not in argv:
         argv += ['--guide-plan-skip', ','.join(bad)]
+    if not json_out:
+        argv += ['--json-out', tmp_json]     # for the shipped run's guide_plan rows
     timeout = float(os.environ.get('KICAD_GUIDE_PLAN_RETRY_TIMEOUT') or
                     max(300.0, 3.0 * (time.time() - _PROCESS_T0)))
     print(f"\nGuide plan: {', '.join(bad)} ended open or apart from its guide "
@@ -11449,6 +11465,12 @@ def _guide_plan_retry(args, argv, out_idx, out, bad, board, run_nets) -> dict:
         after = _guide_open_nets(parse_kicad_pcb(child_out), run_nets)
         rec['open_before'], rec['open_after'] = sorted(before), sorted(after)
         if len(after) <= len(before):
+            if not json_out and os.path.isfile(tmp_json):
+                try:
+                    with open(tmp_json, encoding='utf-8') as fh:
+                        rec['shipped_guide_plan'] = json.load(fh).get('guide_plan')
+                except (OSError, ValueError):
+                    pass
             if json_out and os.path.isfile(tmp_json):
                 os.replace(tmp_json, json_out)
             for p in tmp_files():

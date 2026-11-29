@@ -388,6 +388,11 @@ def _check_folds(verts: List[_Vertex], reach: float, cut: float) -> None:
             a2, b2 = at(i, o), at(i + 1, o)
             if (b2[0] - a2[0]) * (b[0] - a[0]) + (b2[1] - a2[1]) * (b[1] - a[1]) <= 0:
                 pa, pb = verts[i].src or a, verts[i + 1].src or b
+                if _same(pa, pb):
+                    raise GuideGeometryError(
+                        f"the corner at ({pa[0]:g}, {pa[1]:g}) is too tight for this "
+                        f"bundle: make the pieces on both sides of it "
+                        f"{2 * cut + 2 * reach + 0.1:.2f} mm or longer")
                 raise GuideGeometryError(
                     f"the guide's piece from ({pa[0]:g}, {pa[1]:g}) to ({pb[0]:g}, {pb[1]:g}) "
                     f"is too short for its corners at this bundle width; lengthen it "
