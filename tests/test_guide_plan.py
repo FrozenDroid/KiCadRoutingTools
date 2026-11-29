@@ -276,6 +276,19 @@ def test_unused_guide_end_is_cut_back():
     assert kept[:4] == pytest.approx((4.0, 0.0, 10.0, 0.0)) and kept[4] == "F.Cu"
 
 
+def test_guide_on_an_input_track_of_its_net_is_graded_followed():
+    # the guide copy and the input track share a position key, so `keep`
+    # accepts both: the guide piece is still on the board
+    seg = lambda: Segment(start_x=0, start_y=0, end_x=10, end_y=0, width=0.25,
+                          layer="F.Cu", net_id=1)
+    pcb = SimpleNamespace(nets={1: SimpleNamespace(name="N")}, vias=[], footprints={},
+                          zones=[SimpleNamespace(net_id=1)], segments=[seg(), seg()])
+    lay = LayResult(rows=[{"guide": "g", "net": "N", "status": "laid", "detail": ""}],
+                    copper={"N": NetCopper([(0.0, 0.0, 10.0, 0.0, "F.Cu")])}, rules={"N": RULE})
+    (row,) = check_followed(pcb, lay, keep=lambda c: True)
+    assert row["status"] == "followed", row
+
+
 def test_route_meets_a_guide_end_as_one_chamfered_track():
     # the guide ends at (2.8, 47.0505), off the 0.05 mm grid; the route comes
     # from the grid point (2.85, 47.05) with a 0.05 mm back-step and turns south

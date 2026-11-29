@@ -859,14 +859,18 @@ def check_followed(pcb, lay: LayResult, trimmed=None,
                                    "copper, so the guide copper was taken out")
                 rows.append(r)
                 continue
-        segs = [s for s in pcb.segments if s.net_id == nid and not keep(s)]
-        vias = [v for v in pcb.vias if v.net_id == nid and not keep(v)]
-        carried = [_covering(segs, *sg) for sg in nc.segments]
+        segs = [s for s in pcb.segments if s.net_id == nid]
+        vias = [v for v in pcb.vias if v.net_id == nid]
+        # input copper is not guide copper, but a guide piece that lies exactly
+        # on it (the two copies share a position key) is still on the board
+        carried = [_covering([s for s in segs if not keep(s)], *sg) for sg in nc.segments]
+        present = [c or _covering(segs, *sg) for c, sg in zip(carried, nc.segments)]
+        carried = [c or [] for c in carried]
         lost_vias = [p for p in nc.vias
                      if not any(math.hypot(v.x - p[0], v.y - p[1]) < 0.002 for v in vias)]
-        if not all(carried) or lost_vias:
+        if not all(present) or lost_vias:
             r['status'] = 'removed'
-            r['detail'] = (f"{sum(1 for c in carried if not c)} of {len(carried)} guide "
+            r['detail'] = (f"{sum(1 for c in present if not c)} of {len(present)} guide "
                            f"segment(s) and {len(lost_vias)} of {len(nc.vias)} guide "
                            f"via(s) are not on the routed board")
             rows.append(r)
@@ -877,7 +881,7 @@ def check_followed(pcb, lay: LayResult, trimmed=None,
             for i in comp:
                 comp_of[id(items[i][1])] = ci
         pad_comps = {comp_of[id(o)] for k, o in items if k == 'pad'}
-        guide_comps = {comp_of[id(s)] for c in carried for s in c}
+        guide_comps = {comp_of[id(s)] for c in present for s in c}
         if has_zone:
             pad_comps = guide_comps = set()   # the pour may join them: not graded
         if len(pad_comps) > 1:
