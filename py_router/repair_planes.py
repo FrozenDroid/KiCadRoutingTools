@@ -382,6 +382,16 @@ except ValueError:
     _RECONNECT_GHOST_RADIUS = 1.0
 
 
+def _knobs_with_net_vias(route_knobs, net_vias_by_name):
+    """#277: `route_knobs` with `net_vias_by_name`, so the casualty reconnect
+    and gate sub-runs draw each net at its own via too. The #562 finalize's
+    route_knobs carry its run's map already and stay as they are; the
+    standalone CLI passes none, so the map the engine read goes in."""
+    if net_vias_by_name and (route_knobs or {}).get('net_vias_by_name') is None:
+        return dict(route_knobs or {}, net_vias_by_name=dict(net_vias_by_name))
+    return route_knobs
+
+
 def _sub_run_kwargs(route_knobs, no_bga_zone, max_iterations, ghost_kwargs):
     """batch_route kwargs a nested reroute sub-run takes from its parent.
 
@@ -1370,6 +1380,7 @@ def _repair_planes_all(
             _v277 = net_vias_by_name.get(getattr(_n277, 'name', None))
             if _v277:
                 _nv_by_id277[_nid277] = (float(_v277[0]), float(_v277[1]))
+    route_knobs = _knobs_with_net_vias(route_knobs, net_vias_by_name)
     _ncfg_memo277 = {}
 
     def _plane_via(nid):

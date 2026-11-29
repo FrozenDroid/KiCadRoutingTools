@@ -8096,6 +8096,17 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             and os.environ.get('KICAD_PLANE_FINALIZE', '1') == '1'):
         try:
             _finalize_depth(+1)
+            # #277: the pour-net copper of the board before the finalize, so
+            # _retry_plane_cut counts the copper the finalize and the passes
+            # after it add, not the run's own routing of a pour net
+            if (not return_results and output_file
+                    and os.path.isfile(output_file)
+                    and os.environ.get('KICAD_PLANE_CUT_RETRY', '1') != '0'
+                    and 'pre_finalize' not in _PLANE_CUT):
+                try:
+                    _PLANE_CUT['pre_finalize'] = _pour_net_items(output_file)
+                except Exception as _e277p:                     # noqa: BLE001
+                    print(f"  (pre-finalize plane copper not read: {_e277p})")
             # #1063: the finalize's in-process plane cleanups skip the strict
             # collapse; the end-of-run pass grades their copper with the rest.
             from cleanup_pipeline import defer_strict_collapse as _dsc1063
@@ -10944,46 +10955,59 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         return successful, failed, total_time, results_data
     return successful, failed, total_time
 
-def _plane_copper_added(input_file: str, output_file: str) -> int:
-    """The segments and vias on pour nets that `output_file` has and
-    `input_file` does not: every plane-repair item (taps, region joins, gate
-    straps, last-resort vias, oracle links) of the run."""
+def _pour_net_items(path: str, pours=None):
+    """(Counter of segment and via keys on the pour nets of the board at
+    `path`, the pour net names). `pours` overrides the pour nets."""
     from collections import Counter
+    board = parse_kicad_pcb(path)
+    names = {nid: n.name for nid, n in board.nets.items()}
+    if pours is None:
+        pours = {names.get(z.net_id)
+                 for z in pour_zones(getattr(board, 'zones', None) or [])}
+    keys = Counter()
+    for s in board.segments:
+        n = names.get(s.net_id)
+        if n in pours:
+            keys[('s', n, s.layer, round(s.start_x, 4), round(s.start_y, 4),
+                  round(s.end_x, 4), round(s.end_y, 4))] += 1
+    for v in board.vias:
+        n = names.get(v.net_id)
+        if n in pours:
+            keys[('v', n, round(v.x, 4), round(v.y, 4))] += 1
+    return keys, set(pours)
 
-    def items(path, pours=None):
-        board = parse_kicad_pcb(path)
-        names = {nid: n.name for nid, n in board.nets.items()}
-        if pours is None:
-            pours = {names.get(z.net_id)
-                     for z in pour_zones(getattr(board, 'zones', None) or [])}
-        keys = Counter()
-        for s in board.segments:
-            n = names.get(s.net_id)
-            if n in pours:
-                keys[('s', n, s.layer, round(s.start_x, 4), round(s.start_y, 4),
-                      round(s.end_x, 4), round(s.end_y, 4))] += 1
-        for v in board.vias:
-            n = names.get(v.net_id)
-            if n in pours:
-                keys[('v', n, round(v.x, 4), round(v.y, 4))] += 1
-        return keys, pours
 
-    out, pours = items(output_file)
-    return sum((out - items(input_file, pours)[0]).values())
+def _plane_copper_added(output_file: str) -> Optional[int]:
+    """The segments and vias on pour nets that `output_file` has and the
+    board before the plane finalize did not (`_PLANE_CUT['pre_finalize']`):
+    the finalize's taps, region joins, gate straps, last-resort vias and
+    oracle links, and what the passes after it add to a pour net. The run's
+    own routing of a pour net in --nets lands before the finalize and is not
+    counted. None when no finalize snapshot was taken."""
+    pre = _PLANE_CUT.get('pre_finalize')
+    if not pre:
+        return None
+    out, _ = _pour_net_items(output_file, pre[1])
+    return sum((out - pre[0]).values())
 
 
 def _plane_cut_record(args, rc: int, copper: bool) -> dict:
     """This run's _PLANE_CUT with the final grade lifted to the top, and
-    with `copper` its plane-repair item count (_plane_copper_added)."""
-    rec = {k: v for k, v in _PLANE_CUT.items() if k != 'final'}
-    final = _PLANE_CUT.get('final') or {}
-    rec['split_planes'] = list(final.get('split_planes') or [])
-    rec['open_pad_pairs'] = final.get('open_pad_pairs')
+    with `copper` its plane-repair item count (_plane_copper_added).
+    Without a final re-grade, `graded` is False and split_planes and
+    open_pad_pairs are None (unknown)."""
+    rec = {k: v for k, v in _PLANE_CUT.items()
+           if k not in ('final', 'pre_finalize')}
+    final = _PLANE_CUT.get('final')
+    rec['graded'] = final is not None
+    rec['split_planes'] = (list(final.get('split_planes') or [])
+                           if final is not None else None)
+    rec['open_pad_pairs'] = (final.get('open_pad_pairs')
+                             if final is not None else None)
     rec['plane_copper'] = None
     if copper:
         try:
-            rec['plane_copper'] = _plane_copper_added(args.input_file,
-                                                      args.output_file)
+            rec['plane_copper'] = _plane_copper_added(args.output_file)
         except Exception as e:                                  # noqa: BLE001
             print(f"  (plane copper count skipped: {e})")
     rec['exit'] = rc
@@ -11011,11 +11035,38 @@ def _plane_cut_better(child, parent) -> bool:
     return cs <= ps and co <= po and (cs, co, cc) < (ps, po, pc)
 
 
-def _split_plane_exit(rec, rc: int) -> int:
+def _plane_cut_counts(rec) -> str:
+    """'S split plane(s), P open pad pair(s) and C plane-repair item(s)' of
+    a record, with '?' for a count it does not have."""
+    def n(v):
+        return '?' if v is None else v
+    sp = rec.get('split_planes')
+    return (f"{n(None if sp is None else len(sp))} split plane(s), "
+            f"{n(rec.get('open_pad_pairs'))} open pad pair(s) and "
+            f"{n(rec.get('plane_copper'))} plane-repair item(s)")
+
+
+def _split_plane_exit(rec, rc: int, quick: int = 0) -> int:
     """#277: under --escalation off, a run that ships a pour net split exits
     PLANE_SPLIT_EXIT (also over --strict-sizes' 3); the policy forbids the
-    smaller via that could have joined it."""
-    if not rec.get('split_planes') or rc not in (0, 3):
+    smaller via that could have joined it.
+
+    The split pour nets come from the final re-grade. A run without one (a
+    checkpoint stop, a run with no summary) takes the oracle's verdict: links
+    it left unconnected per KiCad mean a split plane. A --quick run skips
+    the plane finalize, so its pours are split by design: no exit 4 then."""
+    if quick or rc not in (0, 3):
+        return rc
+    split = rec.get('split_planes')
+    if split is None:
+        left = int(rec.get('oracle_remaining') or 0)
+        if not left:
+            return rc
+        why = (f"the KiCad oracle left {left} pour link(s) unconnected and no "
+               f"final re-grade ran")
+    elif split:
+        why = f"{', '.join(split)} ship(s) in pieces"
+    else:
         return rc
     try:
         from fab_tiers import get_escalation_policy
@@ -11023,9 +11074,44 @@ def _split_plane_exit(rec, rc: int) -> int:
             return rc
     except Exception:                                           # noqa: BLE001
         return rc
-    print(f"Plane split (#277): {', '.join(rec['split_planes'])} ship(s) in "
-          f"pieces under --escalation off; exit {PLANE_SPLIT_EXIT}.")
+    print(f"Plane split (#277): {why} under --escalation off; "
+          f"exit {PLANE_SPLIT_EXIT}.")
     return PLANE_SPLIT_EXIT
+
+
+def _popen_group(cmd, **kwargs):
+    """subprocess.Popen of `cmd` in a process group of its own, so that
+    _kill_group stops its kicad-cli and other children with it."""
+    import subprocess
+    if os.name == 'nt':
+        kwargs['creationflags'] = (kwargs.get('creationflags', 0)
+                                   | subprocess.CREATE_NEW_PROCESS_GROUP)
+    else:
+        kwargs['start_new_session'] = True
+    return subprocess.Popen(cmd, **kwargs)
+
+
+def _kill_group(proc) -> None:
+    """Stop `proc` and the processes it started (_popen_group): SIGKILL to
+    its process group on POSIX, `taskkill /T /F` on Windows. Falls back to
+    proc.kill() when that fails (a child that started a session of its own
+    then keeps running)."""
+    import subprocess
+    try:
+        if os.name == 'nt':
+            subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)],
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=30)
+        else:
+            import signal
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    proc.wait()
 
 
 def _retry_plane_cut(args, rc: int) -> int:
@@ -11041,16 +11127,21 @@ def _retry_plane_cut(args, rc: int) -> int:
     the output that ships, PLANE_SPLIT_EXIT included (_split_plane_exit).
 
     Off with KICAD_PLANE_CUT_RETRY=0, and for --ordering other than mps,
-    --mps-reverse-rounds, --preview, --skip-routing and an output that is
-    the input file. KICAD_PLANE_CUT_RETRY_TIMEOUT (s) bounds the child; the
-    default is three times this run's time, at least 300 s."""
+    --mps-reverse-rounds, --preview, --skip-routing, --quick (no plane
+    finalize to cut a plane), an output that is the input file, and a run
+    without a final re-grade (nothing to compare the child against: a
+    checkpoint stop, a run with no summary). KICAD_PLANE_CUT_RETRY_TIMEOUT
+    (s) bounds the child; the default is three times this run's time, at
+    least 300 s. A child that runs past it is stopped with its process
+    group, kicad-cli included."""
     import glob
-    import subprocess
     import threading
     out = os.path.abspath(args.output_file) if args.output_file else ''
+    quick = int(getattr(args, 'quick', 0) or 0)
     child_run = bool(os.environ.get('KICAD_PLANE_CUT_RETRY_CHILD'))
     eligible = (os.environ.get('KICAD_PLANE_CUT_RETRY', '1') != '0'
                 and not child_run
+                and not quick
                 and not getattr(args, 'mps_reverse_rounds', False)
                 and getattr(args, 'ordering', 'mps') == 'mps'
                 and not getattr(args, 'preview', False)
@@ -11059,9 +11150,14 @@ def _retry_plane_cut(args, rc: int) -> int:
                 and os.path.abspath(args.input_file) != out)
     rec = _plane_cut_record(args, rc, copper=False)
     want = eligible and _plane_cut_needed(rec)
+    if want and not rec['graded']:
+        print("Plane cut (#277): the plane finalize joined regions or the "
+              "oracle had links, but no final re-grade ran, so there is no "
+              "grade to compare an order retry against; no retry.")
+        want = False
     if (want or child_run) and out and os.path.isfile(out):
         rec = _plane_cut_record(args, rc, copper=True)
-    rc = _split_plane_exit(rec, rc)
+    rc = _split_plane_exit(rec, rc, quick)
     rec['exit'] = rc
     print('JSON_PLANE_CUT: ' + json.dumps(rec), flush=True)
     if not want:
@@ -11102,7 +11198,8 @@ def _retry_plane_cut(args, rc: int) -> int:
     lines, held_min, child, timed_out, kept = [], [], None, False, False
     proc = None
     try:
-        proc = subprocess.Popen(
+        import subprocess
+        proc = _popen_group(
             [sys.executable, os.path.abspath(__file__)] + argv, env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             bufsize=1)
@@ -11121,8 +11218,7 @@ def _retry_plane_cut(args, rc: int) -> int:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            proc.kill()
-            proc.wait()
+            _kill_group(proc)
         reader.join(timeout=30)
         for line in lines:
             if line.startswith('JSON_PLANE_CUT: '):
@@ -11142,8 +11238,7 @@ def _retry_plane_cut(args, rc: int) -> int:
             kept = True
     finally:
         if proc is not None and proc.poll() is None:
-            proc.kill()
-            proc.wait()
+            _kill_group(proc)
         for p in tmp_files():
             try:
                 os.remove(p)
@@ -11151,20 +11246,14 @@ def _retry_plane_cut(args, rc: int) -> int:
                 pass
     if kept:
         print(f"Plane cut (#277): kept the reversed order: "
-              f"{len(child['split_planes'])} split plane(s), "
-              f"{child['open_pad_pairs']} open pad pair(s), "
-              f"{child['plane_copper']} plane-repair item(s), against "
-              f"{len(rec['split_planes'])}, {rec['open_pad_pairs']} and "
-              f"{rec['plane_copper']}.")
+              f"{_plane_cut_counts(child)}, against "
+              f"{_plane_cut_counts(rec)}.")
         if held_min:
             print(held_min[-1])
         return proc.returncode
     print("Plane cut (#277): kept the first order; the reversed order "
           + ("timed out." if timed_out else
-             f"exited {proc.returncode} with "
-             f"{len(child['split_planes'])} split plane(s), "
-             f"{child['open_pad_pairs']} open pad pair(s) and "
-             f"{child['plane_copper']} plane-repair item(s)."
+             f"exited {proc.returncode} with {_plane_cut_counts(child)}."
              if child is not None else
              f"exited {proc.returncode} without a record."))
     return rc

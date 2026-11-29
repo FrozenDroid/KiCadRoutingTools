@@ -50,6 +50,19 @@ def test_another_nets_via_leaves_the_join_at_the_run_via():
     assert _repair_vias({'SIG': (0.8, 0.4)}) == [(0.6, 0.3), (0.6, 0.3)]
 
 
+def test_the_reconnect_sub_runs_get_the_per_net_vias():
+    # the standalone CLI passes no route_knobs; its casualty reconnects and
+    # gate sub-runs take their batch_route kwargs from them (_sub_run_kwargs)
+    vias = {'GND': (0.8, 0.4)}
+    kw = repair_planes._sub_run_kwargs(
+        repair_planes._knobs_with_net_vias(None, vias), False, 100, {})
+    assert kw['net_vias_by_name'] == vias
+    # the route step's own map, as the #562 finalize forwards it, stands
+    run = {'net_vias_by_name': {'+3V3': (0.7, 0.35)}, 'via_cost': 5}
+    assert repair_planes._knobs_with_net_vias(run, vias) is run
+    assert repair_planes._knobs_with_net_vias(None, None) is None
+
+
 if __name__ == '__main__':
     import traceback
     tests = [(n, f) for n, f in sorted(globals().items())

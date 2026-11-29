@@ -52,6 +52,7 @@ def test_a_split_plane_under_off_exits_non_zero_after_a_retry():
         assert rc == route.PLANE_SPLIT_EXIT, (rc, log[-3000:])
         rec = _record(log)
         assert rec and rec[0]['split_planes'] == ['GND'], rec
+        assert rec[0]['graded'] and isinstance(rec[0]['plane_copper'], int), rec
         # the child ran, wrote its summary to the temporary name, and lost
         assert '  [retry] JSON_PLANE_CUT: ' in log
         assert 'out.plane-cut-retry.json-out.json' in log
@@ -76,6 +77,13 @@ def test_only_escalation_off_turns_a_split_plane_into_an_exit_code():
         assert route._split_plane_exit(split, 3) == route.PLANE_SPLIT_EXIT
         assert route._split_plane_exit(split, 2) == 2
         assert route._split_plane_exit({'split_planes': []}, 0) == 0
+        # a --quick board skips the plane finalize: split by design
+        assert route._split_plane_exit(split, 0, quick=1) == 0
+        # no final re-grade: the oracle's verdict decides
+        assert route._split_plane_exit(
+            {'split_planes': None, 'oracle_remaining': 2}, 0) == route.PLANE_SPLIT_EXIT
+        assert route._split_plane_exit(
+            {'split_planes': None, 'oracle_remaining': 0}, 0) == 0
         for policy in ('fab', 'board'):
             fab_tiers.set_escalation_policy(policy)
             assert route._split_plane_exit(split, 0) == 0
@@ -94,6 +102,86 @@ def test_the_retry_ships_only_a_better_board():
     assert not better({'split_planes': [], 'open_pad_pairs': 2, 'plane_copper': 0}, base)
     assert not better(dict(base), base)
     assert not better({'split_planes': [], 'open_pad_pairs': 0, 'plane_copper': None}, base)
+
+
+def test_no_retry_without_a_final_regrade():
+    # a checkpoint stop or a run without a summary has no 'final' grade: the
+    # child could never be judged better, so it must not start
+    from types import SimpleNamespace
+    folder = tempfile.mkdtemp()
+    saved = dict(route._PLANE_CUT)
+    popen = route._popen_group
+    try:
+        out = os.path.join(folder, 'out.kicad_pcb')
+        shutil.copy(WALLED, out)
+        args = SimpleNamespace(input_file=WALLED, output_file=out, quick=0,
+                               ordering='mps', mps_reverse_rounds=False,
+                               preview=False, skip_routing=False, json_out=None)
+        route._PLANE_CUT.clear()
+        route._PLANE_CUT.update(region_joins=1, oracle_links=0, oracle_failed=0,
+                                oracle_remaining=0)
+
+        def no_child(*a, **k):
+            raise AssertionError('the retry started a child')
+        route._popen_group = no_child
+        os.environ.pop('KICAD_PLANE_CUT_RETRY_CHILD', None)
+        assert route._retry_plane_cut(args, 0) == 0
+        assert os.listdir(folder) == ['out.kicad_pcb']
+    finally:
+        route._popen_group = popen
+        route._PLANE_CUT.clear()
+        route._PLANE_CUT.update(saved)
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_plane_copper_counts_only_what_came_after_the_finalize():
+    # the snapshot holds the board before the finalize, the run's own GND
+    # routing included; only copper added after it counts
+    folder = tempfile.mkdtemp()
+    saved = dict(route._PLANE_CUT)
+    try:
+        before = os.path.join(folder, 'before.kicad_pcb')
+        after = os.path.join(folder, 'after.kicad_pcb')
+        with open(WALLED) as fh:
+            text = fh.read()
+        seg = ('\t(segment (start 3 1) (end 5 1) (width 0.2) (layer "B.Cu") '
+               '(net "GND") (uuid "277a0000-0000-4000-8000-000000000001"))\n')
+        own = seg.replace('(start 3 1) (end 5 1)', '(start 3 2) (end 5 2)'
+                          ).replace('0001"', '0002"')
+        cut = text.rstrip()[:-1]
+        with open(before, 'w') as fh:
+            fh.write(cut + own + ')\n')
+        with open(after, 'w') as fh:
+            fh.write(cut + own + seg + ')\n')
+        route._PLANE_CUT.clear()
+        assert route._plane_copper_added(after) is None
+        route._PLANE_CUT['pre_finalize'] = route._pour_net_items(before)
+        assert route._plane_copper_added(before) == 0
+        assert route._plane_copper_added(after) == 1
+    finally:
+        route._PLANE_CUT.clear()
+        route._PLANE_CUT.update(saved)
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_a_stopped_child_takes_its_own_children_with_it():
+    # the retry child runs kicad-cli; a timeout must stop those too
+    import time
+    proc = route._popen_group(
+        ['sh', '-c', 'sleep 60 & echo $!; wait'], stdout=subprocess.PIPE, text=True)
+    grandchild = int(proc.stdout.readline())
+    route._kill_group(proc)
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        try:
+            with open(f'/proc/{grandchild}/stat') as fh:
+                if fh.read().split(') ')[1].startswith('Z'):
+                    break
+        except FileNotFoundError:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError(f'pid {grandchild} still runs')
 
 
 def test_a_cut_is_any_join_link_or_split_plane():
