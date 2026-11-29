@@ -13,7 +13,7 @@ from typing import Dict, List, NamedTuple, Optional, Tuple
 from kicad_parser import PCBData, Segment, Via, is_immutable_copper
 from routing_utils import pos_key, POSITION_DECIMALS
 from geometry_utils import point_to_segment_distance, segments_intersect
-from via_span import HELD_OUTSIDE_SPAN
+from via_span import COPPER_ONLY_HOLDS
 
 # Read once at import: both are checked inside per-segment cleanup loops (hot).
 _COLLAPSE_DEBUG = os.environ.get('KICAD_COLLAPSE_DEBUG')
@@ -559,9 +559,11 @@ def _sense_copper(item) -> bool:
     #1842: a via-span step's hold on the copper outside its span
     (`via_span.HELD_OUTSIDE_SPAN`) keeps that copper from being ripped; it
     carries no sense current, so a route ending at an earlier step's escape
-    via or stub is bridged onto it like onto any other copper of its net."""
+    via or stub is bridged onto it like onto any other copper of its net.
+    An interleaved row's planned copper (`interleave_escape`) is bridged
+    onto the same way."""
     held = getattr(item, 'held_by', '')
-    return bool(getattr(item, 'sense', '') or (held and held != HELD_OUTSIDE_SPAN))
+    return bool(getattr(item, 'sense', '') or (held and held not in COPPER_ONLY_HOLDS))
 
 
 def length_graded_net_ids(pcb_data: PCBData, config) -> set:

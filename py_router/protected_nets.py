@@ -527,14 +527,15 @@ def held_net_reasons(pcb_data) -> Dict[str, str]:
     group holds (#1279, Segment.held_by). Read straight from the board,
     including copper a via-span step has set aside for a call (#1842)."""
     out: Dict[str, str] = {}
-    from via_span import HELD_OUTSIDE_SPAN, set_aside
+    from via_span import COPPER_ONLY_HOLDS, set_aside
     aside = set_aside(pcb_data)
     for it in (list(pcb_data.segments) + list(pcb_data.vias)
                + aside.get('segments', []) + aside.get('vias', [])):
         held = getattr(it, 'held_by', '')
-        if held == HELD_OUTSIDE_SPAN:
-            # #1842: a via-span step holds the COPPER it could not lay again;
-            # the net's routes on the span stay rippable
+        if held in COPPER_ONLY_HOLDS:
+            # #1842: a via-span step holds the COPPER it could not lay again,
+            # and an interleaved row's plan holds the copper it laid; the
+            # net's routes stay rippable
             continue
         net = pcb_data.nets.get(it.net_id) if held and it.net_id else None
         if net is not None and net.name:

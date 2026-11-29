@@ -4760,6 +4760,15 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # track map above used to switch off in the sub-run: a lap then routed a
     # net through the gap a scoped rule had closed to this pass.
     _reconcile_kwargs['scoped_clearance_rules'] = _scoped_rules_of(config)
+    # Interleaved connector rows (interleave_escape.py): where two nets' pads
+    # alternate in one row (USB-C D+/D-), the row is planned and its copper
+    # laid here: after the pour barriers and the net widths are set, which
+    # the plan is held to, and before the base map build, so every map sees
+    # the copper.
+    from interleave_escape import escape_interleaved_rows
+    escape_interleaved_rows(pcb_data, config, list(single_ended_nets),
+                            all_swap_vias, all_swap_segments, verbose=verbose)
+    _clk.mark("interleaved rows")
     # #1842: under a via span the builders read the board without the copper
     # outside the span
     from via_span import obstacle_board as _obstacle_board1842

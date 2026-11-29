@@ -611,6 +611,13 @@ def escape_pads(pcb_data, config, net_ids, all_swap_vias, all_swap_segments,
 #: `held_by` of copper a via-span step holds in place (`hold_outside_copper`)
 HELD_OUTSIDE_SPAN = 'via-span: copper outside the span'
 
+#: `held_by` values that hold only the copper itself: no pass moves or rips
+#: that copper, but the net stays rippable and routable like any other, and
+#: a route may be bridged onto the copper. Every other `held_by` is a
+#: `sense:` group's hold, which protects the whole net.
+from interleave_escape import HELD_INTERLEAVE  # noqa: E402
+COPPER_ONLY_HOLDS = frozenset({HELD_OUTSIDE_SPAN, HELD_INTERLEAVE})
+
 
 def hold_outside_copper(pcb_data, span) -> int:
     """Mark the board's copper that lies wholly or partly OUTSIDE ``span`` as
