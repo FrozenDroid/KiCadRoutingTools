@@ -56,6 +56,14 @@ UNBLOCK_REFIT_MARGIN_MM = 0.05  # mm (absolute; NOT a fraction like check_drc's 
 VIA_COST = 75  # 50 -> 75: #586 corpus (via75: -8 verdict, DRC -13, and composes with hw 2.3)
 VIA_PROXIMITY_COST = 10
 TURN_COST = 1000
+# Percent surcharge on a 45-degree step (0 = off): above ~41 a long diagonal
+# costs more than the L-shaped path on the same layer, so routes run along the
+# axes. The smoother prices its shortcuts the same way.
+DIAGONAL_COST = 0
+# With DIAGONAL_COST on: the smoother cuts each 90-degree corner with a 45-degree
+# chamfer this far (mm) along each leg, and a 45-degree leg up to this chamfer's
+# length pays no surcharge there. 0 = keep 90-degree corners.
+DIAGONAL_CHAMFER = 0.5
 STUB_PROXIMITY_COST = 0.2
 TRACK_PROXIMITY_COST = 0.0
 
@@ -381,6 +389,8 @@ PARAM_RANGES = {
     'proximity_heuristic_factor': {'min': 0.0, 'max': 0.2, 'inc': 0.01, 'digits': 2},
     'turn_cost': {'min': 0, 'max': 10000},
     'direction_preference_cost': {'min': 0, 'max': 10000},
+    'diagonal_cost': {'min': 0, 'max': 10000},
+    'diagonal_chamfer': {'min': 0.0, 'max': 5.0, 'inc': 0.05, 'digits': 2},
     'max_ripup': {'min': 0, 'max': 50},
     'stub_proximity_radius': {'min': 0.0, 'max': 10.0, 'inc': 0.5, 'digits': 1},
     'stub_proximity_cost': {'min': 0.0, 'max': 5.0, 'inc': 0.1, 'digits': 1},

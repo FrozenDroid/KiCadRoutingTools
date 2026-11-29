@@ -768,7 +768,23 @@ impl GridSearch {
                 // but is capped so it too cannot zero the step.
                 let path_discount_pct =
                     router.get_path_attraction_bonus(ngx, ngy, current.layer, dx, dy);
-                let base_step = move_cost + turn_cost + proximity_cost + direction_penalty;
+                // Diagonal surcharge (diagonal_cost percent, 0 = off). The
+                // per-cell proximity costs are charged per STEP, so a 45 step
+                // crosses sqrt(2) cells of length for one cell's proximity
+                // cost, and every soft-cost field made diagonals cheaper per
+                // mm than axis runs. With the knob on, a diagonal step pays
+                // its proximity per length (x DIAG_COST/ORTHO_COST) and then
+                // diagonal_cost percent of its length and proximity cost.
+                // Above ~41% a diagonal costs more than the L-shaped path on
+                // the same layer, in a proximity field or out of one.
+                let diagonal_penalty = if router.diagonal_cost > 0 && dx != 0 && dy != 0 {
+                    let prox = proximity_cost.max(0) as i64;
+                    let prox_len = prox * DIAG_COST as i64 / ORTHO_COST as i64;
+                    let surcharge = (move_cost as i64 + prox_len) * router.diagonal_cost as i64 / 100;
+                    (prox_len - prox + surcharge).min(i32::MAX as i64 / 4) as i32
+                } else { 0 };
+                let base_step = move_cost + turn_cost + proximity_cost + direction_penalty
+                    + diagonal_penalty;
                 let after_vert = (base_step - attraction_bonus).max(move_cost / 10);
                 let step_cost = (after_vert * (100 - path_discount_pct) / 100)
                     .max(move_cost / 10);
@@ -957,6 +973,7 @@ pub struct GridRouter {
     proximity_heuristic_cost: i32,  // Expected proximity cost per grid step (added to heuristic)
     layer_direction_preferences: Vec<u8>,  // Per-layer direction preference (0=horizontal, 1=vertical, 255=none)
     direction_preference_cost: i32,  // Cost penalty for non-preferred direction moves
+    diagonal_cost: i32,  // Percent surcharge on a 45-degree step's length + proximity cost (0 = off)
     // Bus routing: attraction to a previously routed path (same layer only)
     // Stores path with direction vectors: (gx, gy, layer, dx, dy) where dx,dy are normalized direction
     attraction_path: Vec<(i32, i32, u8, i8, i8)>,  // Path to attract to with direction
@@ -990,13 +1007,14 @@ pub struct GridRouter {
 #[pymethods]
 impl GridRouter {
     #[new]
-    #[pyo3(signature = (via_cost, h_weight, turn_cost=None, via_proximity_cost=1, vertical_attraction_radius=0, vertical_attraction_bonus=0, layer_costs=None, proximity_heuristic_cost=None, layer_direction_preferences=None, direction_preference_cost=0, attraction_radius=0, attraction_bonus=0, attraction_cross_layer_pct=0, attraction_potential=0))]
+    #[pyo3(signature = (via_cost, h_weight, turn_cost=None, via_proximity_cost=1, vertical_attraction_radius=0, vertical_attraction_bonus=0, layer_costs=None, proximity_heuristic_cost=None, layer_direction_preferences=None, direction_preference_cost=0, attraction_radius=0, attraction_bonus=0, attraction_cross_layer_pct=0, attraction_potential=0, diagonal_cost=0))]
     pub fn new(via_cost: i32, h_weight: f32, turn_cost: Option<i32>, via_proximity_cost: Option<i32>,
                vertical_attraction_radius: i32, vertical_attraction_bonus: i32,
                layer_costs: Option<Vec<i32>>, proximity_heuristic_cost: Option<i32>,
                layer_direction_preferences: Option<Vec<u8>>, direction_preference_cost: i32,
                attraction_radius: i32, attraction_bonus: i32,
-               attraction_cross_layer_pct: i32, attraction_potential: i32) -> Self {
+               attraction_cross_layer_pct: i32, attraction_potential: i32,
+               diagonal_cost: i32) -> Self {
         Self {
             via_cost,
             h_weight,
@@ -1008,6 +1026,7 @@ impl GridRouter {
             proximity_heuristic_cost: proximity_heuristic_cost.unwrap_or(0),  // Default: no proximity estimate
             layer_direction_preferences: layer_direction_preferences.unwrap_or_default(),
             direction_preference_cost,
+            diagonal_cost: diagonal_cost.max(0),
             attraction_path: Vec::new(),
             attraction_radius,
             attraction_bonus,

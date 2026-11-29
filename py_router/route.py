@@ -297,7 +297,8 @@ def _dump_engine_config(engine, cfg):
 _FINALIZE_ROUTE_KNOBS = (
     'via_cost', 'ordering_strategy', 'direction_order', 'max_iterations',
     'max_probe_iterations', 'heuristic_weight', 'turn_cost',
-    'direction_preference_cost', 'proximity_heuristic_factor',
+    'direction_preference_cost', 'diagonal_cost', 'diagonal_chamfer',
+    'proximity_heuristic_factor',
     'stub_proximity_radius', 'stub_proximity_cost', 'via_proximity_cost',
     'bga_proximity_radius', 'bga_proximity_cost', 'bga_exclusion_zones',
     'disable_bga_zones', 'track_proximity_distance', 'track_proximity_cost',
@@ -2701,6 +2702,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 heuristic_weight: float = defaults.HEURISTIC_WEIGHT,
                 turn_cost: int = 1000,
                 direction_preference_cost: int = defaults.DIRECTION_PREFERENCE_COST,
+                diagonal_cost: int = defaults.DIAGONAL_COST,
+                diagonal_chamfer: float = defaults.DIAGONAL_CHAMFER,
                 bus_enabled: bool = False,
                 bus_detection_radius: float = 5.0,
                 bus_attraction_radius: float = 5.0,
@@ -3666,6 +3669,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         layers=layers, max_iterations=max_iterations,
         max_probe_iterations=max_probe_iterations, heuristic_weight=heuristic_weight,
         turn_cost=turn_cost, direction_preference_cost=direction_preference_cost,
+        diagonal_cost=diagonal_cost, diagonal_chamfer=diagonal_chamfer,
         bus_enabled=bus_enabled, bus_detection_radius=bus_detection_radius,
         bus_attraction_radius=bus_attraction_radius, bus_attraction_bonus=bus_attraction_bonus,
         bus_min_nets=bus_min_nets,
@@ -11587,6 +11591,13 @@ For differential pair routing, use route_diff.py:
                         help=f"Penalty for direction changes, encourages straighter paths (default: {defaults.TURN_COST})")
     parser.add_argument("--direction-preference-cost", type=int, default=defaults.DIRECTION_PREFERENCE_COST,
                         help=f"Penalty for non-preferred layer direction, 0=disabled (default: {defaults.DIRECTION_PREFERENCE_COST})")
+    parser.add_argument("--diagonal-cost", type=int, default=defaults.DIAGONAL_COST,
+                        help="Percent surcharge on a 45-degree step, after its proximity costs are charged per "
+                             "length; above ~41 a diagonal costs more than the L-shaped path on the same layer, "
+                             f"so routes run along the axes. The smoother prices shortcuts the same way. 0=disabled (default: {defaults.DIAGONAL_COST})")
+    parser.add_argument("--diagonal-chamfer", type=float, default=defaults.DIAGONAL_CHAMFER,
+                        help="With --diagonal-cost: the smoother cuts each 90-degree corner with a 45-degree chamfer "
+                             f"this far along each leg, in mm, where it clears. 0=keep the corners (default: {defaults.DIAGONAL_CHAMFER})")
     parser.add_argument("--bus", action="store_true",
                         help="Enable auto-detection and routing of bus groups (nets with clustered endpoints)")
     parser.add_argument("--bus-detection-radius", type=float, default=defaults.BUS_DETECTION_RADIUS,
@@ -12380,6 +12391,8 @@ For differential pair routing, use route_diff.py:
                 heuristic_weight=args.heuristic_weight,
                 turn_cost=args.turn_cost,
                 direction_preference_cost=args.direction_preference_cost,
+                diagonal_cost=args.diagonal_cost,
+                diagonal_chamfer=args.diagonal_chamfer,
                 bus_enabled=args.bus,
                 bus_detection_radius=args.bus_detection_radius,
                 bus_attraction_radius=args.bus_attraction_radius,

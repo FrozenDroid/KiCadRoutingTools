@@ -5610,6 +5610,29 @@ def _octolinear_bends(A, B):
     return out
 
 
+def _axis_bends(A, B):
+    """The two axis-only L-elbows from A to B (horizontal-then-vertical and
+    vertical-then-horizontal), as lists of INTERMEDIATE points. Empty when A->B
+    is already axis-aligned."""
+    ax, ay = A
+    bx, by = B
+    adx, ady = abs(bx - ax), abs(by - ay)
+    if adx < 1e-9 or ady < 1e-9:
+        return []
+    return [[(round(bx, 4), round(ay, 4))], [(round(ax, 4), round(by, 4))]]
+
+
+def _diag_weighted_len(a, b, surcharge, free_len):
+    """Length of leg a->b as the router prices it under --diagonal-cost: a
+    45-degree leg longer than free_len counts (1 + surcharge) times its
+    length, every other leg its plain length."""
+    d = math.hypot(b[0] - a[0], b[1] - a[1])
+    if surcharge > 0 and d > free_len + 1e-9 \
+            and abs(b[0] - a[0]) > 1e-6 and abs(b[1] - a[1]) > 1e-6:
+        return d * (1.0 + surcharge)
+    return d
+
+
 def nudge_grazing_octolinear(results, pcb_data: PCBData, scope_net_ids=None,
                              clearance: float = 0.1,
                              keep_input_copper: bool = False,
@@ -5926,7 +5949,10 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
         bends expose) equal in length to floating-point roundoff with
         strictly fewer emitted legs -- a jog that is already a shortest
         octolinear path loses its needless corner at the same length;
-        min_gain is never an allowance to get longer;
+        min_gain is never an allowance to get longer. With --diagonal-cost
+        on, lengths are priced as the router prices them (a 45-degree leg
+        costs its surcharge, each corner the chamfer length), so an axis
+        L-elbow may replace a shorter diagonal and add copper;
       * strands no same-net copper: mid-span via taps, pad touches, and
         T/X-touching sibling tracks hold their span un-collapsed unless the
         touch sits at a kept endpoint;
@@ -6002,6 +6028,24 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
     # like config.track_obstacle_clearance does at the stamp sites.
     _trk_clr = (getattr(config, 'track_clearances', None) or None
                 if config is not None else None)
+
+    # --diagonal-cost: price legs as the router does, so a shortcut does not
+    # turn the axis runs the router chose back into long diagonals, and offer
+    # the axis-only L-elbows as connectors too. A 45-degree leg no longer than
+    # the --diagonal-chamfer cut is priced at its plain length, and each
+    # 90-degree corner left over gets that chamfer where it clears. Each corner
+    # of a span is also charged the cut length: with diagonals dearer than axis
+    # runs, a staircase and an L cost the same, and without the charge a
+    # staircase whose L does not clear could never collapse to a diagonal.
+    _diag_sur = max(0, getattr(config, 'diagonal_cost', 0) or 0) / 100.0 \
+        if config is not None else 0.0
+    _diag_cut = max(0.0, getattr(config, 'diagonal_chamfer', 0.0) or 0.0) \
+        if _diag_sur > 0 else 0.0
+    _diag_free = _diag_cut * math.sqrt(2.0)
+    _diag_corner = _diag_cut
+
+    def _wlen(a, b):
+        return _diag_weighted_len(a, b, _diag_sur, _diag_free)
 
     edge_rings, edge_outer, edge_cutouts = board_edge_geometry(pcb_data.board_info)
     board_bounds = pcb_data.board_info.board_bounds
@@ -6446,6 +6490,8 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                         # it (a shortest-path detour around a pad: joint pass 3
                         # legs at 10.24 mm, two phases 3 legs at 9.66 mm --
                         # tests/test_958_smoother_equal_length.py).
+                        # With --diagonal-cost on, both phases compare priced
+                        # lengths (_wlen plus the corner charge), not copper.
                         #
                         # Same-net touches were found on the ORIGINAL legs. On a
                         # later polyline a touch pins the leg its original leg
@@ -6527,9 +6573,21 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                             """One greedy pass over polyline poly -> {i: (j, pts)}."""
                             m = len(poly) - 1
                             pcum = [0.0]
+                            rcum = [0.0]
                             for p in range(m):
-                                pcum.append(pcum[-1] + math.hypot(poly[p + 1][0] - poly[p][0],
+                                pcum.append(pcum[-1] + _wlen(poly[p], poly[p + 1]))
+                                rcum.append(rcum[-1] + math.hypot(poly[p + 1][0] - poly[p][0],
                                                                   poly[p + 1][1] - poly[p][1]))
+                            # tcum[k]: corners (real direction changes) at
+                            # vertices 1..k, for the --diagonal-cost corner charge.
+                            tcum = [0] * (m + 1)
+                            for p in range(1, m):
+                                ux, uy = poly[p][0] - poly[p - 1][0], poly[p][1] - poly[p - 1][1]
+                                vx, vy = poly[p + 1][0] - poly[p][0], poly[p + 1][1] - poly[p][1]
+                                tcum[p] = tcum[p - 1] + (
+                                    abs(ux * vy - uy * vx) > 1e-6 * math.hypot(ux, uy) * math.hypot(vx, vy)
+                                    or ux * vx + uy * vy < 0)
+                            tcum[m] = tcum[m - 1] if m > 0 else 0
                             tl, pl = _legsets(poly, leg_pos)
 
                             def span_free(i, j):
@@ -6557,17 +6615,29 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                             while i < m:
                                 found = None
                                 for j in range(m, i + 1, -1):
-                                    sub_len = pcum[j] - pcum[i]
+                                    sub_len = pcum[j] - pcum[i] + _diag_corner * (tcum[j - 1] - tcum[i])
+                                    _plain_sub = rcum[j] - rcum[i]
                                     if not allow_tie and sub_len <= min_gain:
                                         break             # closer spans only shrink
                                     if not span_free(i, j):
                                         continue
                                     A, B = poly[i], poly[j]
-                                    for inter in _octolinear_bends(A, B):
+                                    _bends = _octolinear_bends(A, B)
+                                    if _diag_sur > 0:
+                                        # Cheapest connector first, as priced.
+                                        _bends = sorted(
+                                            _bends + _axis_bends(A, B),
+                                            key=lambda it: sum(
+                                                _wlen(a, b) for a, b in
+                                                zip([A] + it, it + [B]))
+                                            + _diag_corner * len(it))
+                                    for inter in _bends:
                                         pts = [A] + inter + [B]
                                         lengths = [math.hypot(b[0] - a[0], b[1] - a[1])
                                                    for a, b in zip(pts, pts[1:])]
-                                        new_len = sum(lengths)
+                                        new_len = sum(_wlen(a, b) for a, b in zip(pts, pts[1:])) \
+                                            + _diag_corner * max(0, sum(d > _SMOOTH_DEGENERATE_LEG
+                                                                        for d in lengths) - 1)
                                         _is_tie = (allow_tie
                                                    and abs(new_len - sub_len) <= _SMOOTH_TIE_TOL
                                                    and sum(d > _SMOOTH_DEGENERATE_LEG
@@ -6602,7 +6672,8 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                                         # untouched, inside the field as well --
                                         # those pay real length for the space,
                                         # the trade #536 has always made.
-                                        if _is_tie and _dense_boxes and any(
+                                        if (_is_tie or sum(lengths) > _plain_sub - min_gain) \
+                                                and _dense_boxes and any(
                                                 _in_dense_field(pts[q][0], pts[q][1],
                                                                 pts[q + 1][0], pts[q + 1][1])
                                                 for q in range(len(pts) - 1)):
@@ -6647,6 +6718,55 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                                     k += 1
                             return res
 
+                        def chamfer_corners(tagged):
+                            """Cut each axis-to-axis 90-degree corner of tagged
+                            with a 45-degree leg _diag_cut along each side (at
+                            most half of either leg) when the new leg clears,
+                            puts no more keep-away band track than the two leg
+                            ends it replaces, stays out of fine-pitch pad
+                            fields, and no same-net touch lies within reach of
+                            the copper it removes."""
+                            res = [tagged[0]]
+                            for p in range(1, len(tagged) - 1):
+                                a, c, b = res[-1], tagged[p], tagged[p + 1]
+                                ux, uy = c[0] - a[0], c[1] - a[1]
+                                vx, vy = b[0] - c[0], b[1] - c[1]
+                                lu, lv = math.hypot(ux, uy), math.hypot(vx, vy)
+                                axis_u = min(abs(ux), abs(uy)) < 1e-6
+                                axis_v = min(abs(vx), abs(vy)) < 1e-6
+                                cut = round(min(_diag_cut, lu / 2.0, lv / 2.0), 4)
+                                if not (axis_u and axis_v and lu > 1e-6 and lv > 1e-6
+                                        and abs(ux * vx + uy * vy) < 1e-6 * lu * lv
+                                        and cut > _SMOOTH_DEGENERATE_LEG * 10):
+                                    res.append(c)
+                                    continue
+                                # Move only the coordinate along each leg, so
+                                # the shortened legs stay exactly on their axis.
+                                # (cut is rounded once, so the chamfer is exactly 45 degrees.)
+                                p1 = ((c[0] - math.copysign(cut, ux), c[1]) if abs(ux) > abs(uy)
+                                      else (c[0], c[1] - math.copysign(cut, uy)))
+                                p2 = ((c[0] + math.copysign(cut, vx), c[1]) if abs(vx) > abs(vy)
+                                      else (c[0], c[1] + math.copysign(cut, vy)))
+                                reach = cut * math.sqrt(2.0)
+                                near = any(math.hypot(tx - c[0], ty - c[1]) < reach + r
+                                           for tx, ty, _k, r in touches) or any(
+                                    point_to_pad_distance(c[0], c[1], pad)
+                                    < reach + w / 2.0 + COINCIDENCE_TOL
+                                    for pad, _k in pad_touches)
+                                if near or (_dense_boxes and _in_dense_field(
+                                        p1[0], p1[1], p2[0], p2[1])) \
+                                        or not clears_m(p1[0], p1[1], p2[0], p2[1]) or (
+                                        in_band is not None and
+                                        band_m(p1[0], p1[1], p2[0], p2[1]) >
+                                        band_m(p1[0], p1[1], c[0], c[1]) +
+                                        band_m(c[0], c[1], p2[0], p2[1]) + 1e-9):
+                                    res.append(c)
+                                    continue
+                                res.append((p1[0], p1[1], None))
+                                res.append((p2[0], p2[1], None))
+                            res.append(tagged[-1])
+                            return res
+
                         tagged = [(x, y, k) for k, (x, y) in enumerate(vpts)]
                         tagged = apply(tagged, collapse(vpts, list(range(n)), False))
                         pos = {t[2]: p for p, t in enumerate(tagged) if t[2] is not None}
@@ -6654,6 +6774,8 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                                    else None for k in range(n)]
                         tagged = apply(tagged, collapse([(t[0], t[1]) for t in tagged],
                                                         leg_pos, True))
+                        if _diag_cut > 0:
+                            tagged = chamfer_corners(tagged)
 
                         # Back onto ORIGINAL vertex indices: each run between two
                         # surviving original vertices that is not the untouched

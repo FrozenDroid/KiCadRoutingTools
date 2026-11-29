@@ -855,11 +855,18 @@ ROUTE_CLI_ONLY = {
 # row or an alias. Listed so this gate stays green while the list stays
 # visible; taking an entry off is that code change.
 #
-# EMPTY now. It held --component (a route step never read its refs, so a
+# It earlier held --component (a route step never read its refs, so a
 # replay routed every net), the keepout / guide-corridor layer and spacing
 # flags (controls that were never reset), and --no-fix-drc-settings (its
 # checkbox was a preference no step reset); each left when its fix landed.
-ROUTE_KNOWN_GAPS = {}
+ROUTE_KNOWN_GAPS = {
+    '--diagonal-cost': "opt-in diagonal surcharge (router and smoother); the "
+                       "GUI has no control for it yet, so a replay routes "
+                       "with diagonals at their plain cost",
+    '--diagonal-chamfer': "the smoother's corner chamfer under "
+                          "--diagonal-cost; no GUI control yet, like "
+                          "--diagonal-cost",
+}
 
 # REACHED, but the control is not restored by swig_gui's
 # reset_params_to_defaults, which the plan executor runs before EVERY step: a

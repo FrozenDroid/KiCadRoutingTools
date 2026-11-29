@@ -95,6 +95,10 @@ CLI_ONLY_OK = {
     # Both run the CLIs (also from the GUI's Place + Route); the GUI's own
     # routing always routes to ship.
     "quick": "a placement review / seed judge via the CLI; the GUI routes to ship",
+    # Opt-in diagonal surcharge and its smoother chamfer: no GUI control yet,
+    # so the GUI routes with both at their defaults (surcharge off).
+    "diagonal_cost": "opt-in CLI knob; no GUI control yet, the GUI routes with it off",
+    "diagonal_chamfer": "used only with diagonal_cost, which the GUI leaves off",
     # (net_name_patterns was exempted here as "the GUI has no raw globs".
     # REVERSED: ai_plan resolving a plan's globs to exact names BEFORE the
     # call is not the reason the exemption is safe, it is the reason it was

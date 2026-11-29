@@ -1321,6 +1321,8 @@ def get_common_config_kwargs(
     keepout_layer: str = "User.2",
     ripup_abandon_metric: str = 'stranded',
     ripup_blocker_select: str = 'count',
+    diagonal_cost: int = 0,
+    diagonal_chamfer: float = 0.5,
 ) -> Dict:
     """
     Build config kwargs dict from common parameters.
@@ -1341,6 +1343,8 @@ def get_common_config_kwargs(
         heuristic_weight=heuristic_weight,
         turn_cost=turn_cost,
         direction_preference_cost=direction_preference_cost,
+        diagonal_cost=diagonal_cost,
+        diagonal_chamfer=diagonal_chamfer,
         bus_enabled=bus_enabled,
         bus_detection_radius=bus_detection_radius,
         bus_attraction_radius=bus_attraction_radius,

@@ -445,6 +445,8 @@ class GridRouteConfig:
     # ever moved off routing_defaults' value again, re-measure rather than
     # assuming either that coherence is free or that it is harmless.
     direction_preference_cost: int = 250  # Cost penalty for non-preferred direction (0 = disabled)
+    diagonal_cost: int = 0  # Percent surcharge on a 45-degree step, in the router and the smoother (0 = off)
+    diagonal_chamfer: float = 0.5  # mm: with diagonal_cost on, the smoother's 45-degree chamfer at a 90-degree corner (0 = none)
     # Bus routing - auto-detection and parallel routing of grouped nets
     bus_enabled: bool = False  # Enable bus detection and routing
     bus_detection_radius: float = 5.0  # mm - max endpoint distance to form bus

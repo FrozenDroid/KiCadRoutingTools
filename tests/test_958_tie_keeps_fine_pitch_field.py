@@ -273,10 +273,14 @@ def t_the_guard_is_scoped_to_ties_and_cheap():
         check('t_the_guard_is_scoped_to_ties_and_cheap', False,
               'smooth_octolinear_chains not found')
         return
+    # --diagonal-cost prices connectors above their copper, so the guard also
+    # covers a connector that is not plain-shorter; with it off that clause is
+    # false for every connector that is not a tie.
     check('t_the_guard_only_touches_ties',
-          '_is_tie and _dense_boxes' in body,
-          'gated on _is_tie, so strictly-shorter collapses are untouched '
-          'inside the field as well')
+          '(_is_tie or sum(lengths) > _plain_sub - min_gain) \\\n'
+          '                                                and _dense_boxes' in body,
+          'gated on _is_tie (or a connector not plain-shorter), so '
+          'strictly-shorter collapses are untouched inside the field as well')
     # COST: the guard must be a bbox test, not a geometry query. That is what
     # makes its position in the ladder irrelevant -- unlike the reverted
     # waiting-pad cut, whose per-candidate distance query had to sit behind the

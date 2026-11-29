@@ -3268,6 +3268,7 @@ def _route_net_with_obstacles_impl(pcb_data: PCBData, net_id: int, config: GridR
                         proximity_heuristic_cost=prox_h_cost,
                         layer_direction_preferences=config.get_layer_direction_preferences(),
                         direction_preference_cost=config.direction_preference_cost,
+                        diagonal_cost=config.diagonal_cost,
                         attraction_radius=bus_attraction_radius_grid,
                         attraction_bonus=bus_attraction_bonus,
                         attraction_cross_layer_pct=bus_xlayer_pct,
@@ -6248,6 +6249,7 @@ def _route_multipoint_main_impl(
                         proximity_heuristic_cost=prox_h_cost,
                         layer_direction_preferences=config.get_layer_direction_preferences(),
                         direction_preference_cost=config.direction_preference_cost,
+                        diagonal_cost=config.diagonal_cost,
                         attraction_radius=bus_attraction_radius_grid,
                         attraction_bonus=bus_attraction_bonus,
                         attraction_cross_layer_pct=bus_xlayer_pct,
@@ -7148,7 +7150,8 @@ def _route_multipoint_taps_impl(
                         layer_costs=config.get_layer_costs(),
                         proximity_heuristic_cost=0,  # Set per-route below
                         layer_direction_preferences=config.get_layer_direction_preferences(),
-                        direction_preference_cost=config.direction_preference_cost)
+                        direction_preference_cost=config.direction_preference_cost,
+                        diagonal_cost=config.diagonal_cost)
 
     # Per-layer fractional track margins (#156): exact extra half-width over
     # the stamps' reserve, no ceil, no +1 (see track_margins_for_net).
