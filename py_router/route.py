@@ -11210,6 +11210,7 @@ def _stage_guide_plan(args, pcb_data, net_names, net_clearances,
         print(f"route.py: error: --guide-plan: {e}", file=sys.stderr)
         sys.exit(2)
     name_to_id = {n.name: nid for nid, n in pcb_data.nets.items()}
+    names_by_id = {nid: n.name for nid, n in pcb_data.nets.items()}
     clearances = net_clearances or {}
     cu = [l for l in (getattr(pcb_data.board_info, 'copper_layers', None) or args.layers)
           if str(l).endswith('.Cu')]
@@ -11267,7 +11268,8 @@ def _stage_guide_plan(args, pcb_data, net_names, net_clearances,
             r['detail'] = "a --power-nets net routes without a guide"
         print(f"Guide plan: {r['guide']} / {r['net']}: {r['status']} -- {r['detail']}"
               + (f" at ({r['at'][0]}, {r['at'][1]})" if 'at' in r else ''))
-    stage = {'staged': None, 'lay': lay, 'run_nets': set(net_names)}
+    stage = {'staged': None, 'lay': lay, 'run_nets': set(net_names),
+             'clearances': {names_by_id.get(nid): c for nid, c in clearances.items()}}
     if not lay.copper:
         return stage
     staged = staged_path_for(args.output_file or '', args.input_file)
@@ -11357,6 +11359,21 @@ def _finish_guide_plan(args, rc: int, stage: dict) -> int:
             left[net] = NetCopper(segments=on, vias=vias if on else [])
             trimmed[net] = round(trimmed[net] + gone, 3)
         lay.copper.update(left)
+    # the route meets each guide end as one octolinear track
+    from guide_plan import tidy_guide_ends
+    ids = {n.name: nid for nid, n in board.nets.items()}
+    t_rm, t_add, moved, n_back, n_cham = tidy_guide_ends(
+        board, lay, {ids[n]: c for n, c in stage['clearances'].items() if n in ids})
+    if t_rm or t_add:
+        from kicad_writer import add_tracks_and_vias_to_pcb
+        names = {nid: n.name for nid, n in board.nets.items()}
+        _strip_written_copper(out, t_rm, [], names)
+        add_tracks_and_vias_to_pcb(out, out, t_add, [], net_id_to_name=names)
+        lay.copper.update(moved)
+        print(f"Guide plan: joined the route to the guide ends: took out {n_back} "
+              f"back-step(s) to an end, chamfered {n_cham} corner(s)")
+        board = parse_kicad_pcb(out)
+    if trimmed or t_rm or t_add:
         if getattr(args, 'write_fill', False):
             # the fill was written around the copper just taken out
             try:

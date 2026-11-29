@@ -30,7 +30,11 @@ import sys
 import tempfile
 from types import SimpleNamespace
 
-import pytest
+try:
+    import pytest
+except ImportError:       # run_all.py runs this file as a script
+    print("SKIP: pytest is not installed")
+    sys.exit(77)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "rust_router"))
@@ -38,7 +42,8 @@ sys.path.insert(0, os.path.join(ROOT, "py_router"))
 from geometry_utils import segment_to_segment_distance  # noqa: E402
 from guide_plan import (GuideGeometryError, GuidePlanError, NetRule,  # noqa: E402
                         check_followed, dead_route_ends, guide_copper, lay_guides,
-                        parse_guide_plan, trim_loose_ends, LayResult, NetCopper)
+                        parse_guide_plan, tidy_guide_ends, trim_loose_ends,
+                        LayResult, NetCopper)
 from kicad_parser import (Segment, hold_copper, is_immutable_copper,  # noqa: E402
                           parse_kicad_pcb)
 
@@ -75,6 +80,9 @@ def test_plan_loads():
                  {"name": "b", "nets": ["A"],
                   "stretches": [{"layer": "F.Cu", "points": [[0, 2], [1, 2]]}]}]},
      "already in guide"),
+    ({"guides": [{"nets": ["A", "B"], "pitch": -0.4,
+                  "stretches": [{"layer": "F.Cu", "points": [[0, 0], [1, 0]]}]}]},
+     '"pitch"'),
 ])
 def test_malformed_plan_says_why(doc, why):
     with pytest.raises(GuidePlanError) as e:
@@ -109,6 +117,18 @@ def test_nets_run_side_by_side_in_order():
     assert ay1 == ay2 < 0 < by1 == by2
     assert by1 - ay1 == pytest.approx(0.45, abs=0.002)   # 0.25 + 0.2
     assert _min_gap(c["A"], c["B"]) >= RULE.clearance
+
+
+def test_pitch_sets_the_spacing_and_a_pitch_below_the_minimum_is_refused():
+    stretch = [{"layer": "F.Cu", "points": [[0, 0], [10, 0]]}]
+    g = parse_guide_plan({"guides": [{"nets": ["A", "B"], "pitch": 0.7,
+                                      "stretches": stretch}]})[0]
+    c = guide_copper(g, {"A": RULE, "B": RULE})
+    assert c["B"].segments[0][1] - c["A"].segments[0][1] == pytest.approx(0.7)
+    g = parse_guide_plan({"guides": [{"nets": ["A", "B"], "pitch": 0.4,
+                                      "stretches": stretch}]})[0]
+    with pytest.raises(GuideGeometryError, match="below the smallest legal pitch"):
+        guide_copper(g, {"A": RULE, "B": RULE})      # 0.25 + 0.2 = 0.45
 
 
 def test_square_corner_is_chamfered_on_every_net():
@@ -251,6 +271,27 @@ def test_unused_guide_end_is_cut_back():
     assert kept[:4] == pytest.approx((4.0, 0.0, 10.0, 0.0)) and kept[4] == "F.Cu"
 
 
+def test_route_meets_a_guide_end_as_one_chamfered_track():
+    # the guide ends at (2.8, 47.0505), off the 0.05 mm grid; the route comes
+    # from the grid point (2.85, 47.05) with a 0.05 mm back-step and turns south
+    seg = lambda x1, y1, x2, y2: Segment(start_x=x1, start_y=y1, end_x=x2, end_y=y2,
+                                         width=0.15, layer="B.Cu", net_id=1)
+    guide, back, down = seg(6, 47.0505, 2.8, 47.0505), seg(2.8, 47.0505, 2.85, 47.05), \
+        seg(2.85, 47.05, 2.85, 48.15)
+    pcb = SimpleNamespace(nets={1: SimpleNamespace(name="N")}, vias=[], footprints={},
+                          pads_by_net={}, zones=[], segments=[guide, back, down])
+    lay = LayResult(rows=[], copper={"N": NetCopper([(6, 47.0505, 2.8, 47.0505, "B.Cu")])},
+                    rules={"N": NetRule(0.15, 0.15, 0.6, 0.3)})
+    rm, add, moved, n_back, n_chamfer = tidy_guide_ends(pcb, lay)
+    assert (n_back, n_chamfer) == (1, 1) and {id(s) for s in rm} == {id(guide), id(back), id(down)}
+    (g, diag, rest) = add
+    assert g["end"] == diag["start"] and diag["end"] == rest["start"]
+    dx, dy = diag["end"][0] - diag["start"][0], diag["end"][1] - diag["start"][1]
+    assert abs(abs(dx) - abs(dy)) < 1e-6                     # 45 degrees
+    assert rest["start"][0] == pytest.approx(2.85) and rest["end"] == (2.85, 48.15)
+    assert moved["N"].segments == [(6, 47.0505) + g["end"] + ("B.Cu",)]
+
+
 def test_dead_route_end_is_cut_back_to_a_crossing_track():
     seg = lambda x1, y1, x2, y2: Segment(start_x=x1, start_y=y1, end_x=x2, end_y=y2,
                                          width=0.25, layer="F.Cu", net_id=1)
@@ -286,6 +327,56 @@ def _route(tmp, plan, nets):
     with open(js) as fh:
         doc = json.load(fh)
     return out, doc, r.stdout
+
+
+def _wall_board(path):
+    """20 x 12 mm, nets A and B each with a pad near the top and one near the
+    bottom edge, on F.Cu."""
+    def fp(ref, x, y, nid, net):
+        return (' (footprint "L:P" (layer "F.Cu") (at %s %s)\n'
+                '  (property "Reference" "%s" (at 0 -2 0) (layer "F.SilkS") '
+                '(effects (font (size 1 1) (thickness 0.15))))\n'
+                '  (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") '
+                '(net %d "%s")))\n' % (x, y, ref, nid, net))
+    body = (fp("PA1", 5, 2, 1, "A") + fp("PA2", 5, 10, 1, "A")
+            + fp("PB1", 15, 2, 2, "B") + fp("PB2", 15, 10, 2, "B")
+            + ' (gr_rect (start 0 0) (end 20 12) (stroke (width 0.1) (type solid)) '
+              '(fill none) (layer "Edge.Cuts"))\n')
+    with open(path, "w") as fh:
+        fh.write('(kicad_pcb (version 20240108) (generator "pcbnew") '
+                 '(general (thickness 1.6))\n (paper "A4")\n'
+                 ' (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+                 ' (setup)\n (net 0 "")\n (net 1 "A")\n (net 2 "B")\n' + body + ')\n')
+
+
+@pytest.mark.integration
+def test_guide_that_leaves_its_nets_open_is_dropped_by_a_second_route():
+    # the bundle runs across the whole board on the only routing layer: A's
+    # track walls B's top pad off, and B's track A's bottom pad
+    with tempfile.TemporaryDirectory() as tmp:
+        board, out, js = (os.path.join(tmp, f) for f in ("b.kicad_pcb", "out.kicad_pcb",
+                                                         "out.json"))
+        _wall_board(board)
+        plan = os.path.join(tmp, "plan.json")
+        with open(plan, "w") as fh:
+            json.dump({"guides": [{"name": "wall", "nets": ["A", "B"], "stretches": [
+                {"layer": "F.Cu", "points": [[0.7, 6], [19.3, 6]]}]}]}, fh)
+        r = subprocess.run([sys.executable, "py_router/route.py", board, out, "--nets", "A", "B",
+                            "--track-width", "0.25", "--clearance", "0.2", "--via-size", "0.6",
+                            "--via-drill", "0.3", "--layers", "F.Cu",
+                            "--board-edge-clearance", "0.5", "--guide-plan", plan,
+                            "--json-out", js], cwd=ROOT, capture_output=True, text=True,
+                           timeout=900)
+        assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+        with open(js) as fh:
+            gp = json.load(fh)["guide_plan"]
+        assert {row["status"] for row in gp["first_run"]["nets"]} == {"open"}
+        assert gp["first_run"]["retry"]["kept"] and gp["first_run"]["retry"]["open_after"] == []
+        assert {row["status"] for row in gp["nets"]} == {"dropped"}
+        line = next(l for l in r.stdout.splitlines() if l.startswith("JSON_GUIDE_PLAN: "))
+        assert json.loads(line[len("JSON_GUIDE_PLAN: "):]) == gp     # console = --json-out
+        assert _connected(out, ["A", "B"])
+        assert not [f for f in os.listdir(tmp) if "guide-plan" in f]
 
 
 def _connected(board, nets):

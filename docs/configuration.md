@@ -1118,15 +1118,16 @@ Notes:
 
 `--guide-plan plan.json` lays a routing plan as copper before the router runs. Each guide
 lists its nets in order and a path of stretches, each on one copper layer, with waypoints in
-mm. The nets run side by side in that order at the smallest legal pitch (half of each track
-width plus the larger net-class clearance), every corner sharper than 45 degrees gets a
+mm. The nets run side by side in that order at the guide's `pitch` (mm, centre to centre),
+or by default at the smallest legal pitch (half of each track width plus the larger net-class
+clearance). Every corner sharper than 45 degrees gets a
 chamfer on every net, and where two stretches meet on different layers the nets fan out
 (at 45 degrees or less) to a row of vias. The router then connects each net's pads to its guide copper by
 normal routing, smoothing and chamfers included. Supported by `route.py` only.
 
 ```json
 {"guides": [
-  {"name": "usb-cc", "nets": ["USB_CC2", "USB_CC1"],
+  {"name": "usb-cc", "nets": ["USB_CC2", "USB_CC1"], "pitch": 0.45,
    "stretches": [{"layer": "B.Cu", "points": [[7.0, 39.6], [7.0, 44.9], [5.0, 46.9], [2.8, 46.9]]}]},
   {"name": "pd-i2c", "nets": ["PD_SCL", "PD_SDA"],
    "stretches": [{"layer": "F.Cu", "points": [[7.9, 56.9], [7.9, 57.3]]},
@@ -1143,6 +1144,8 @@ normal routing, smoothing and chamfers included. Supported by `route.py` only.
   a piece too short for its corners, a reversal) is reported `invalid`.
 - To bring an inner-layer bundle to pads on an outer layer, end it with a short stretch on
   the outer layer: the vias then stand in a row at the junction.
+- A `pitch` below the smallest legal pitch makes the guide `invalid`. At the minimum, two
+  tracks read as one double line; a wider pitch reads as a bus.
 - A net follows one guide. A `--power-nets` net, or a net outside `--nets`, is not laid.
   Guide copper takes each net's track width and via size from the board's net classes and
   `.kicad_dru` rules, or from `--track-width` / `--via-size`. A guide with a net that has
@@ -1154,8 +1157,10 @@ copper, pad or drill within clearance, a keep-out, or the board edge leaves that
 guide out (`blocked`, with the place), and the net routes normally. The laid copper is held
 in place for the run: no pass moves it to another layer, rips it or re-bends it. After the
 route, guide copper the route leaves unused at an end is cut back to where the route meets
-it, together with route copper that led only to the part cut away. Each net is then graded
-on the written board:
+it, together with route copper that led only to the part cut away. Where the route meets a
+guide end, it is joined as one track: a short back-step from a routing-grid point to the end
+goes, and a right angle there gets a 45-degree chamfer where that keeps clearance. Each net
+is then graded on the written board:
 
 | Status | Meaning |
 |--------|---------|
