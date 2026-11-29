@@ -11238,16 +11238,18 @@ def _stage_guide_plan(args, pcb_data, net_names, net_clearances,
         return NetRule(width=width, clearance=clearances.get(nid, args.clearance),
                        via_size=vs, via_drill=vd)
 
-    try:
-        from net_keepouts import (derive_area_keepouts, derive_layer_bans,
-                                  derive_mating_keepouts, derive_part_clearance_keepouts)
-        keepouts = (derive_area_keepouts(rules, pcb_data) + derive_layer_bans(rules, pcb_data)
-                    + derive_part_clearance_keepouts(rules, pcb_data)
-                    + derive_mating_keepouts(pcb_data))
-    except Exception as e:                                      # noqa: BLE001
-        print(f"Guide plan: net-filtered keep-outs not derived ({e}); "
-              f"only the board's rule areas are checked")
-        keepouts = []
+    from net_keepouts import (derive_area_keepouts, derive_layer_bans,
+                              derive_mating_keepouts, derive_part_clearance_keepouts)
+    keepouts = []
+    for derive in (lambda: derive_area_keepouts(rules, pcb_data),
+                   lambda: derive_layer_bans(rules, pcb_data),
+                   lambda: derive_part_clearance_keepouts(rules, pcb_data),
+                   lambda: derive_mating_keepouts(pcb_data)):
+        try:
+            keepouts += derive()
+        except Exception as e:                                  # noqa: BLE001
+            print(f"Guide plan: some net-filtered keep-outs not derived ({e}); "
+                  f"the guides are not checked against them")
 
     power = [pat for pat in (args.power_nets or [])]
     run_nets = {n for n in net_names
@@ -11328,9 +11330,10 @@ def _finish_guide_plan(args, rc: int, stage: dict) -> int:
         from kicad_writer import add_tracks_and_vias_to_pcb
         src = parse_kicad_pcb(args.input_file)
         input_keys = {_copper_key(c) for c in list(src.segments) + list(src.vias)}
-        dead_s, dead_v, short = dead_route_ends(board, trimmed, rm_segs, rm_vias, add,
-                                                keep=lambda c: _copper_key(c) in input_keys)
-        add = add + short
+        dead_s, dead_v, short, drop = dead_route_ends(
+            board, trimmed, rm_segs, rm_vias, add,
+            keep=lambda c: _copper_key(c) in input_keys)
+        add = [a for a in add if not any(a is d for d in drop)] + short
         names = {nid: n.name for nid, n in board.nets.items()}
         _strip_written_copper(out, rm_segs + dead_s, rm_vias + dead_v, names)
         if add:
@@ -11368,18 +11371,21 @@ def _finish_guide_plan(args, rc: int, stage: dict) -> int:
         if record['retry'].get('kept'):
             print(f"Guide plan: shipped the run without the guides of "
                   f"{', '.join(bad)}; its own report is in its --json-out.")
-            print('JSON_GUIDE_PLAN: ' + json.dumps(record), flush=True)
+            # the shipped board's record, with this run's nested, as in --json-out
+            shipped = {'first_run': record}
             json_out = getattr(args, 'json_out', None)
             if json_out and os.path.isfile(json_out):
                 try:
                     with open(json_out, encoding='utf-8') as fh:
                         doc = json.load(fh)
                     doc.setdefault('guide_plan', {})['first_run'] = record
+                    shipped = doc['guide_plan']
                     with open(json_out, 'w', encoding='utf-8') as fh:
                         json.dump(doc, fh, indent=2)
                 except (OSError, ValueError) as e:
                     print(f"  WARNING: could not add the first run's guide_plan to "
                           f"--json-out {json_out}: {e}")
+            print('JSON_GUIDE_PLAN: ' + json.dumps(shipped), flush=True)
             return record['retry']['exit']
     for r in rows:
         print(f"Guide plan: {r['guide']} / {r['net']}: {r['status']} -- {r['detail']}")

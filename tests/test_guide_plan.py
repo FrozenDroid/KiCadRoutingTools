@@ -172,7 +172,16 @@ def test_guide_that_cannot_carry_its_nets_is_refused(stretches, why):
         guide_copper(g, {k: RULE for k in "ABCD"})
 
 
-def test_held_copper_stays_held_after_the_writers_round_trip():
+@pytest.fixture
+def no_holds_left_behind():
+    import kicad_parser
+    saved = set(kicad_parser._HELD_COPPER_KEYS)
+    yield
+    kicad_parser._HELD_COPPER_KEYS.clear()
+    kicad_parser._HELD_COPPER_KEYS.update(saved)
+
+
+def test_held_copper_stays_held_after_the_writers_round_trip(no_holds_left_behind):
     s = Segment(start_x=1.00005, start_y=2.0000149999, end_x=3.0, end_y=4.0,
                 width=0.25, layer="F.Cu", net_id=1)
     hold_copper([s])
@@ -240,6 +249,19 @@ def test_unused_guide_end_is_cut_back():
     assert piece["start"] == pytest.approx((4.0, 0.0)) and piece["end"] == pytest.approx((10.0, 0.0))
     (kept,) = left["N"].segments
     assert kept[:4] == pytest.approx((4.0, 0.0, 10.0, 0.0)) and kept[4] == "F.Cu"
+
+
+def test_dead_route_end_is_cut_back_to_a_crossing_track():
+    seg = lambda x1, y1, x2, y2: Segment(start_x=x1, start_y=y1, end_x=x2, end_y=y2,
+                                         width=0.25, layer="F.Cu", net_id=1)
+    across, dead, onward = seg(0, 0, 10, 0), seg(5, 5, 5, -5), seg(5, -5, 9, -5)
+    pcb = SimpleNamespace(nets={1: SimpleNamespace(name="N")}, vias=[], footprints={},
+                          zones=[], segments=[across, dead, onward])
+    rm, rm_vias, short, drop = dead_route_ends(pcb, ["N"], [], [], [],
+                                               keep=lambda c: c is not dead)
+    assert rm == [dead] and not rm_vias and not drop
+    (piece,) = short          # (5, 5) leads nowhere; the track crosses `across` at y=0
+    assert piece["start"] == pytest.approx((5.0, 0.0)) and piece["end"] == pytest.approx((5.0, -5.0))
 
 
 # --- end to end --------------------------------------------------------------
@@ -310,7 +332,7 @@ def test_guide_off_the_route_is_reported_unused_and_taken_out():
         pcb = parse_kicad_pcb(out)
         assert not [s for s in pcb.segments if abs(s.start_y - 82.5) < 0.3
                     and abs(s.end_y - 82.5) < 0.3]
-        assert dead_route_ends(pcb, nets, [], [], []) == ([], [], [])   # nothing dangles
+        assert dead_route_ends(pcb, nets, [], [], []) == ([], [], [], [])   # nothing dangles
         assert _connected(out, nets)
 
 

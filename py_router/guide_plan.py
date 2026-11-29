@@ -199,6 +199,7 @@ class _Vertex:
     p: Point
     layer_in: Optional[str]      # layer of the segment that ends here
     junction: bool = False       # layer change here
+    src: Optional[Point] = None  # the plan's waypoint a chamfer point came from
 
 
 def centerline(guide: Guide) -> List[_Vertex]:
@@ -246,8 +247,8 @@ def chamfer(verts: List[_Vertex], size: float) -> List[_Vertex]:
             out.append(v)
             continue
         c = min(size, 0.45 * math.dist(a, v.p), 0.45 * math.dist(v.p, b))
-        out.append(_Vertex((v.p[0] - d1[0] * c, v.p[1] - d1[1] * c), v.layer_in))
-        out.append(_Vertex((v.p[0] + d2[0] * c, v.p[1] + d2[1] * c), v.layer_in))
+        out.append(_Vertex((v.p[0] - d1[0] * c, v.p[1] - d1[1] * c), v.layer_in, src=v.p))
+        out.append(_Vertex((v.p[0] + d2[0] * c, v.p[1] + d2[1] * c), v.layer_in, src=v.p))
     out.append(verts[-1])
     return out
 
@@ -368,9 +369,10 @@ def _check_fanout_room(verts: List[_Vertex], taper: float, reach: float) -> None
                     f"fan-out; one side has {seg:.2f} mm")
 
 
-def _check_folds(verts: List[_Vertex], reach: float) -> None:
+def _check_folds(verts: List[_Vertex], reach: float, cut: float) -> None:
     """Every net's path keeps the direction of the centreline: an outer net's
-    offset of a short leg between two corners must not turn around."""
+    offset of a short leg between two corners must not turn around. `cut` is
+    the chamfer size, for the length the message asks for."""
     def at(i, o):
         p = verts[i].p
         if i == 0:
@@ -385,10 +387,11 @@ def _check_folds(verts: List[_Vertex], reach: float) -> None:
         for o in (reach, -reach):
             a2, b2 = at(i, o), at(i + 1, o)
             if (b2[0] - a2[0]) * (b[0] - a[0]) + (b2[1] - a2[1]) * (b[1] - a[1]) <= 0:
+                pa, pb = verts[i].src or a, verts[i + 1].src or b
                 raise GuideGeometryError(
-                    f"the guide's piece from ({a[0]:g}, {a[1]:g}) to ({b[0]:g}, {b[1]:g}) "
+                    f"the guide's piece from ({pa[0]:g}, {pa[1]:g}) to ({pb[0]:g}, {pb[1]:g}) "
                     f"is too short for its corners at this bundle width; lengthen it "
-                    f"to at least {2 * reach + 0.1:.2f} mm")
+                    f"to {2 * cut + 2 * reach + 0.1:.2f} mm or more")
 
 
 def guide_copper(guide: Guide, rules: Dict[str, NetRule]) -> Dict[str, NetCopper]:
@@ -400,7 +403,7 @@ def guide_copper(guide: Guide, rules: Dict[str, NetRule]) -> Dict[str, NetCopper
     verts = chamfer(centerline(guide), chamfer_size(rl))
     reach = max(abs(o) for o in offs) * 1.5
     _check_fanout_room(verts, taper + straight, reach)
-    _check_folds(verts, max(abs(o) for o in offs))
+    _check_folds(verts, max(abs(o) for o in offs), chamfer_size(rl))
     out = {}
     for net, o, vo in zip(guide.nets, offs, voffs):
         runs, vias = net_paths(verts, o, vo, taper, straight)
@@ -755,9 +758,11 @@ def net_components(pcb, net_id):
 
 def _covering(segs, x1, y1, x2, y2, layer, tol=0.002):
     """The same-net segments that carry the guide segment (x1, y1)-(x2, y2):
-    every sample point along it lies on one of them, on `layer`. A cleanup
-    pass may split a guide segment where a route taps it, so an exact match
-    is not required. None when some sample point lies on no segment."""
+    every sample point along it lies on one of them, on `layer`, and each of
+    them runs along the guide segment (a route that only crosses or touches
+    it does not carry it). A cleanup pass may split a guide segment where a
+    route taps it, so an exact match is not required. None when some sample
+    point lies on no segment."""
     from geometry_utils import point_to_segment_distance
     L = math.dist((x1, y1), (x2, y2))
     ux, uy = ((x2 - x1) / L, (y2 - y1) / L) if L > _EPS else (0.0, 0.0)
@@ -1035,11 +1040,13 @@ def dead_route_ends(pcb, nets, rm_segs, rm_vias, add, keep=lambda item: False):
     """The route copper of `nets` that leads nowhere once trim_loose_ends'
     cuts are made, repeatedly: a track end that touches no other copper of
     the net and no pad is cut back to the nearest place where other copper
-    meets the track (the whole track when that is its other end), and a via
-    that joins fewer than two layers and sits on no pad goes. Items `keep`
-    accepts (input copper) stay. Returns (segments, vias) of `pcb` to remove
-    and the shortened tracks to add (kicad_writer dicts). A net with a zone
-    is left alone: its copper may end in the pour."""
+    meets or crosses the track (the whole track when that is its other end),
+    and a via that joins fewer than two layers and sits on no pad goes. The
+    pieces in `add` are judged the same way. Items `keep` accepts (input
+    copper) stay. Returns (segments and vias of `pcb` to remove, shortened
+    tracks to add, pieces of `add` that go after all), the tracks as
+    kicad_writer dicts. A net with a zone is left alone: its copper may end
+    in the pour."""
     from geometry_utils import point_to_segment_distance
     from check_drc import segment_to_pad_copper_distance
     from types import SimpleNamespace
@@ -1048,7 +1055,7 @@ def dead_route_ends(pcb, nets, rm_segs, rm_vias, add, keep=lambda item: False):
     gone_v = {id(v) for v in rm_vias}
     zone_nets = {z.net_id for z in getattr(pcb, 'zones', ())}
     name_to_id = {n.name: nid for nid, n in pcb.nets.items()}
-    out_s, out_v, out_add = [], [], []
+    out_s, out_v, out_add, drop_add = [], [], [], []
     for net in nets:
         nid = name_to_id.get(net)
         if nid is None or nid in zone_nets:
@@ -1056,7 +1063,7 @@ def dead_route_ends(pcb, nets, rm_segs, rm_vias, add, keep=lambda item: False):
         segs = [s for s in pcb.segments if s.net_id == nid and id(s) not in gone_s]
         segs += [SimpleNamespace(start_x=a['start'][0], start_y=a['start'][1],
                                  end_x=a['end'][0], end_y=a['end'][1], width=a['width'],
-                                 layer=a['layer'], net_id=nid, added=True)
+                                 layer=a['layer'], net_id=nid, piece=a)
                  for a in add if a['net_id'] == nid]
         vias = [v for v in pcb.vias if v.net_id == nid and id(v) not in gone_v]
         pads = [p for fp in pcb.footprints.values() for p in fp.pads if p.net_id == nid]
@@ -1092,20 +1099,38 @@ def dead_route_ends(pcb, nets, rm_segs, rm_vias, add, keep=lambda item: False):
                 if tol < d < best and point_to_segment_distance(
                         px, py, s.start_x, s.start_y, s.end_x, s.end_y) <= (s.width + w) / 2 + tol:
                     best = d
+            for o in segs:      # a track that crosses s with no shared point
+                if o is s or o.layer != s.layer:
+                    continue
+                ox, oy = o.end_x - o.start_x, o.end_y - o.start_y
+                den = ux * oy - uy * ox
+                if abs(den) < 1e-9:
+                    continue
+                wx, wy = o.start_x - x, o.start_y - y
+                d = (wx * oy - wy * ox) / den
+                k = (wx * uy - wy * ux) / den
+                if -tol <= k <= 1 + tol and tol < d < best:
+                    best = d
             return best, (x + ux * best, y + uy * best)
 
         changed = True
         while changed:
             changed = False
             for s in list(segs):
-                if getattr(s, 'added', False) or keep(s):
+                if keep(s):
                     continue
                 for (x, y), far in (((s.start_x, s.start_y), (s.end_x, s.end_y)),
                                     ((s.end_x, s.end_y), (s.start_x, s.start_y))):
                     if meets(s, x, y):
                         continue
                     segs.remove(s)
-                    out_s.append(s)
+                    own = getattr(s, 'piece', None)
+                    if own is None:
+                        out_s.append(s)
+                    elif any(own is a for a in out_add):
+                        out_add[:] = [a for a in out_add if a is not own]
+                    else:
+                        drop_add.append(own)
                     L = math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
                     d, cut = first_contact(s, x, y, L) if L > _EPS else (L, (x, y))
                     if d < L - tol:
@@ -1114,7 +1139,7 @@ def dead_route_ends(pcb, nets, rm_segs, rm_vias, add, keep=lambda item: False):
                         out_add.append(piece)
                         segs.append(SimpleNamespace(
                             start_x=cut[0], start_y=cut[1], end_x=far[0], end_y=far[1],
-                            width=s.width, layer=s.layer, net_id=nid, added=True))
+                            width=s.width, layer=s.layer, net_id=nid, piece=piece))
                     changed = True
                     break
             for v in list(vias):
@@ -1127,7 +1152,7 @@ def dead_route_ends(pcb, nets, rm_segs, rm_vias, add, keep=lambda item: False):
                     vias.remove(v)
                     out_v.append(v)
                     changed = True
-    return out_s, out_v, out_add
+    return out_s, out_v, out_add, drop_add
 
 
 def staged_path_for(output_file: str, input_file: str) -> str:

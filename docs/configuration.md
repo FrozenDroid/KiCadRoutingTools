@@ -1145,8 +1145,9 @@ normal routing, smoothing and chamfers included. Supported by `route.py` only.
   the outer layer: the vias then stand in a row at the junction.
 - A net follows one guide. A `--power-nets` net, or a net outside `--nets`, is not laid.
   Guide copper takes each net's track width and via size from the board's net classes and
-  `.kicad_dru` rules, or from `--track-width` / `--via-size`. A net with different widths
-  per layer, or a run with `--impedance`, gets no guide.
+  `.kicad_dru` rules, or from `--track-width` / `--via-size`. A guide with a net that has
+  different widths per layer is not laid (`invalid`), and neither is any guide in a run with
+  `--impedance`.
 
 Each net's guide copper is checked against the board before it is laid: another net's
 copper, pad or drill within clearance, a keep-out, or the board edge leaves that net's
