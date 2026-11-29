@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""--guide-plan: a JSON routing plan laid as guide copper before routing.
+
+  - PLAN FILE: the documented shape loads; a malformed plan names its problem.
+  - GEOMETRY: the nets of a guide run side by side in the listed order at
+    track width plus clearance, chamfer each corner sharper than 45 degrees
+    together, and at a layer change fan out at 45 degrees to a row of vias at
+    via pitch. No two nets come within clearance of each other.
+  - CLEARANCE: guide copper over another net's pad, or past the board edge,
+    is not laid; the report gives the place.
+  - AFTER THE ROUTE: guide copper the route leaves unused at an end is cut
+    back to where the route meets it.
+  - END TO END (integration): route.py lays a two-net guide with a layer
+    change on kicad_files/flat_hierarchy, both nets follow it and connect,
+    and the --json-out document reports it; a guide over another net's pad
+    is reported blocked and its net routes without it.
+
+    python3 tests/test_guide_plan.py          # needs the built grid_router
+"""
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "rust_router"))
+sys.path.insert(0, os.path.join(ROOT, "py_router"))
+from geometry_utils import segment_to_segment_distance  # noqa: E402
+from guide_plan import (GuideGeometryError, GuidePlanError, NetRule,  # noqa: E402
+                        check_followed, guide_copper, lay_guides,
+                        parse_guide_plan, trim_loose_ends, LayResult, NetCopper)
+from kicad_parser import Segment, parse_kicad_pcb  # noqa: E402
+
+BOARD = os.path.join(ROOT, "kicad_files", "flat_hierarchy.kicad_pcb")
+RULE = NetRule(width=0.25, clearance=0.2, via_size=0.6, via_drill=0.3)
+
+
+def _guide(nets, stretches, name="g"):
+    return parse_guide_plan({"guides": [{"name": name, "nets": nets,
+                                         "stretches": stretches}]})[0]
+
+
+# --- plan file ---------------------------------------------------------------
+
+def test_plan_loads():
+    g = _guide(["A", "B"], [{"layer": "B.Cu", "points": [[0, 0], [5, 0]]},
+                            {"layer": "F.Cu", "points": [[5, 0], [9, 0]]}])
+    assert g.nets == ["A", "B"]
+    assert [s.layer for s in g.stretches] == ["B.Cu", "F.Cu"]
+
+
+@pytest.mark.parametrize("doc, why", [
+    ({}, '"guides" list'),
+    ({"guides": [{"nets": ["A"], "stretches": [{"layer": "F.Cu", "points": [[0, 0]]}]}]},
+     "at least two points"),
+    ({"guides": [{"nets": ["A"], "stretches": [{"layer": "User.1",
+                                                "points": [[0, 0], [1, 0]]}]}]},
+     "copper layer"),
+    ({"guides": [{"nets": ["A"], "stretches": [{"layer": "F.Cu",
+                                                "points": [[0, 0], [1, "x"]]}]}]},
+     "[x, y]"),
+    ({"guides": [{"name": "a", "nets": ["A"],
+                  "stretches": [{"layer": "F.Cu", "points": [[0, 0], [1, 0]]}]},
+                 {"name": "b", "nets": ["A"],
+                  "stretches": [{"layer": "F.Cu", "points": [[0, 2], [1, 2]]}]}]},
+     "already in guide"),
+])
+def test_malformed_plan_says_why(doc, why):
+    with pytest.raises(GuidePlanError) as e:
+        parse_guide_plan(doc)
+    assert why in str(e.value)
+
+
+# --- geometry ----------------------------------------------------------------
+
+def _min_gap(a, b):
+    """Edge-to-edge distance between two nets' copper (tracks and vias)."""
+    pieces = []
+    for nc in (a, b):
+        p = [(s[0], s[1], s[2], s[3], s[4], RULE.width / 2) for s in nc.segments]
+        p += [(x, y, x, y, '*', RULE.via_size / 2) for (x, y) in nc.vias]
+        pieces.append(p)
+    best = float('inf')
+    for (x1, y1, x2, y2, l1, r1) in pieces[0]:
+        for (u1, v1, u2, v2, l2, r2) in pieces[1]:
+            if l1 != l2 and '*' not in (l1, l2):
+                continue
+            best = min(best, segment_to_segment_distance(x1, y1, x2, y2, u1, v1, u2, v2) - r1 - r2)
+    return best
+
+
+def test_nets_run_side_by_side_in_order():
+    # walking east, the left side is north (-y): A north of B
+    g = _guide(["A", "B"], [{"layer": "F.Cu", "points": [[0, 0], [10, 0]]}])
+    c = guide_copper(g, {"A": RULE, "B": RULE})
+    (ax1, ay1, ax2, ay2, _), = c["A"].segments
+    (bx1, by1, bx2, by2, _), = c["B"].segments
+    assert ay1 == ay2 < 0 < by1 == by2
+    assert by1 - ay1 == pytest.approx(0.45, abs=0.002)   # 0.25 + 0.2
+    assert _min_gap(c["A"], c["B"]) >= RULE.clearance
+
+
+def test_square_corner_is_chamfered_on_every_net():
+    g = _guide(["A", "B", "C"], [{"layer": "F.Cu", "points": [[0, 0], [10, 0], [10, 10]]}])
+    c = guide_copper(g, {n: RULE for n in "ABC"})
+    for nc in c.values():
+        for s, t in zip(nc.segments, nc.segments[1:]):
+            d1 = (s[2] - s[0], s[3] - s[1])
+            d2 = (t[2] - t[0], t[3] - t[1])
+            cos = (d1[0] * d2[0] + d1[1] * d2[1]) / (math.hypot(*d1) * math.hypot(*d2))
+            assert cos > math.cos(math.radians(46))      # no turn sharper than 45
+    assert _min_gap(c["A"], c["B"]) >= RULE.clearance
+    assert _min_gap(c["B"], c["C"]) >= RULE.clearance
+
+
+def test_layer_change_fans_out_to_a_via_row():
+    g = _guide(["A", "B"], [{"layer": "B.Cu", "points": [[0, 0], [5, 0]]},
+                            {"layer": "F.Cu", "points": [[10, 0]]}])
+    c = guide_copper(g, {"A": RULE, "B": RULE})
+    (va,), (vb,) = c["A"].vias, c["B"].vias
+    assert va[0] == pytest.approx(5) and vb[0] == pytest.approx(5)
+    assert math.dist(va, vb) >= RULE.via_size + RULE.clearance
+    for nc in c.values():
+        layers = [s[4] for s in nc.segments]
+        assert layers == sorted(layers, key=["B.Cu", "F.Cu"].index)   # B.Cu, then F.Cu
+        for s in nc.segments:
+            dx, dy = abs(s[2] - s[0]), abs(s[3] - s[1])
+            assert dy <= dx + 1e-9                                 # fan-out at <= 45
+    assert _min_gap(c["A"], c["B"]) >= RULE.clearance
+
+
+def test_layer_change_without_room_is_refused():
+    g = _guide(["A", "B"], [{"layer": "B.Cu", "points": [[0, 0], [0.2, 0]]},
+                            {"layer": "F.Cu", "points": [[5, 0]]}])
+    with pytest.raises(GuideGeometryError, match="straight run"):
+        guide_copper(g, {"A": RULE, "B": RULE})
+
+
+# --- clearance against the board ---------------------------------------------
+
+def _lay(stretches, nets, run_nets=None):
+    pcb = parse_kicad_pcb(BOARD)
+    g = _guide(nets, stretches)
+    return lay_guides([g], pcb, run_nets=set(run_nets or nets),
+                      routing_layers=["F.Cu", "B.Cu"], rule_of=lambda n: RULE,
+                      edge_clearance=0.5, hole_to_hole=0.25)
+
+
+def test_guide_over_a_foreign_pad_is_blocked():
+    # (149.22, 83.82) is R19.1, a through-hole pad of Net-(D11-A)
+    lay = _lay([{"layer": "B.Cu", "points": [[147.0, 83.82], [151.0, 83.82]]}],
+               ["Net-(D8-A)"])
+    (row,) = lay.rows
+    assert row["status"] == "blocked" and "R19" in row["detail"] and "at" in row
+    assert not lay.copper
+
+
+def test_guide_past_the_board_edge_is_blocked():
+    lay = _lay([{"layer": "B.Cu", "points": [[60.0, 50.0], [80.0, 50.0]]}], ["Net-(D8-A)"])
+    assert lay.rows[0]["status"] == "blocked"
+    assert "board edge" in lay.rows[0]["detail"]
+
+
+def test_net_outside_the_run_is_not_laid():
+    lay = _lay([{"layer": "B.Cu", "points": [[153.0, 82.5], [151.0, 82.5]]}],
+               ["Net-(D8-A)"], run_nets=["Net-(D9-A)"])
+    assert lay.rows[0]["status"] == "not_routed"
+
+
+# --- after the route ---------------------------------------------------------
+
+def test_unused_guide_end_is_cut_back():
+    seg = lambda x1, y1, x2, y2: Segment(start_x=x1, start_y=y1, end_x=x2, end_y=y2,
+                                         width=0.25, layer="F.Cu", net_id=1)
+    nc = NetCopper(segments=[(0.0, 0.0, 10.0, 0.0, "F.Cu")])
+    lay = LayResult(rows=[{"guide": "g", "net": "N", "status": "laid", "detail": ""}],
+                    copper={"N": nc}, rules={"N": RULE})
+    pcb = SimpleNamespace(nets={1: SimpleNamespace(name="N")}, vias=[], footprints={},
+                          segments=[seg(0, 0, 10, 0),          # the guide
+                                    seg(4, 5, 4, 0),           # a route meets it at x=4
+                                    seg(10, 0, 12, 0)])        # the far end is used
+    rm_segs, rm_vias, add, trimmed, left = trim_loose_ends(pcb, lay)
+    assert trimmed == {"N": 4.0}
+    assert len(rm_segs) == 1 and not rm_vias
+    (piece,) = add
+    assert piece["start"] == pytest.approx((4.0, 0.0)) and piece["end"] == pytest.approx((10.0, 0.0))
+    (kept,) = left["N"].segments
+    assert kept[:4] == pytest.approx((4.0, 0.0, 10.0, 0.0)) and kept[4] == "F.Cu"
+
+
+# --- end to end --------------------------------------------------------------
+
+def _route(tmp, plan, nets):
+    board = os.path.join(tmp, "b.kicad_pcb")
+    shutil.copyfile(BOARD, board)
+    pro = BOARD[:-len(".kicad_pcb")] + ".kicad_pro"
+    if os.path.isfile(pro):
+        shutil.copyfile(pro, os.path.join(tmp, "b.kicad_pro"))
+    plan_file = os.path.join(tmp, "plan.json")
+    with open(plan_file, "w") as fh:
+        json.dump(plan, fh)
+    out = os.path.join(tmp, "out.kicad_pcb")
+    js = os.path.join(tmp, "out.json")
+    cmd = [sys.executable, "py_router/route.py", board, out, "--nets"] + nets + [
+        "--track-width", "0.25", "--clearance", "0.2", "--via-size", "0.6",
+        "--via-drill", "0.3", "--layers", "F.Cu", "B.Cu",
+        "--guide-plan", plan_file, "--json-out", js]
+    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=900)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    with open(js) as fh:
+        doc = json.load(fh)
+    return out, doc, r.stdout
+
+
+def _connected(board, nets):
+    r = subprocess.run([sys.executable, "py_router/check_connected.py", board, "--nets"] + nets,
+                       cwd=ROOT, capture_output=True, text=True, timeout=300)
+    return "ALL NETS FULLY CONNECTED" in (r.stdout + r.stderr)
+
+
+@pytest.mark.integration
+def test_route_follows_a_guide_with_a_layer_change():
+    # on the straight run between D8.2 (153.67, 77.47) and R9.2 (149.22, 77.47)
+    nets = ["Net-(D8-A)"]
+    plan = {"guides": [{"name": "d8", "nets": nets, "stretches": [
+        {"layer": "B.Cu", "points": [[152.3, 77.47], [151.3, 77.47]]},
+        {"layer": "F.Cu", "points": [[150.3, 77.47]]}]}]}
+    with tempfile.TemporaryDirectory() as tmp:
+        out, doc, _log = _route(tmp, plan, nets)
+        (row,) = doc["guide_plan"]["nets"]
+        assert row["status"] == "followed", row
+        pcb = parse_kicad_pcb(out)
+        nid = next(i for i, n in pcb.nets.items() if n.name == nets[0])
+        on_guide = {s.layer for s in pcb.segments if s.net_id == nid
+                    and abs(s.start_y - 77.47) < 0.002 and abs(s.end_y - 77.47) < 0.002
+                    and min(s.start_x, s.end_x) >= 150.29 and max(s.start_x, s.end_x) <= 152.31}
+        assert on_guide == {"B.Cu", "F.Cu"}
+        assert any(abs(v.x - 151.3) < 0.002 and abs(v.y - 77.47) < 0.002
+                   for v in pcb.vias if v.net_id == nid)
+        assert _connected(out, nets)
+        assert not [f for f in os.listdir(tmp) if "guide-plan" in f]   # staged files gone
+
+
+@pytest.mark.integration
+def test_guide_off_the_route_is_reported_unused_and_taken_out():
+    # a bundle 5 mm south of both nets' straight pad-to-pad runs: the route
+    # connects the pads directly, and the guide copper does not ship
+    nets = ["Net-(D9-A)", "Net-(D8-A)"]
+    plan = {"guides": [{"name": "pair", "nets": nets, "stretches": [
+        {"layer": "B.Cu", "points": [[153.0, 82.5], [151.5, 82.5]]},
+        {"layer": "F.Cu", "points": [[150.0, 82.5]]}]}]}
+    with tempfile.TemporaryDirectory() as tmp:
+        out, doc, _log = _route(tmp, plan, nets)
+        rows = doc["guide_plan"]["nets"]
+        assert {r["status"] for r in rows} == {"unused"}, rows
+        pcb = parse_kicad_pcb(out)
+        assert not [s for s in pcb.segments if abs(s.start_y - 82.5) < 0.3
+                    and abs(s.end_y - 82.5) < 0.3]
+        assert _connected(out, nets)
+
+
+@pytest.mark.integration
+def test_blocked_guide_is_reported_and_its_net_routes_without_it():
+    nets = ["Net-(D8-A)"]
+    plan = {"guides": [{"name": "over-pad", "nets": nets, "stretches": [
+        {"layer": "B.Cu", "points": [[147.0, 83.82], [151.0, 83.82]]}]}]}
+    with tempfile.TemporaryDirectory() as tmp:
+        out, doc, _log = _route(tmp, plan, nets)
+        (row,) = doc["guide_plan"]["nets"]
+        assert row["status"] == "blocked" and "R19" in row["detail"]
+        assert _connected(out, nets)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-q"]))

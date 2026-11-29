@@ -1,0 +1,918 @@
+"""Guide plans (--guide-plan): a coarse routing plan that an agent writes,
+laid as copper before the router runs.
+
+A plan is a JSON file::
+
+    {"guides": [
+      {"name": "usb-cc",
+       "nets": ["USB_CC2", "USB_CC1"],
+       "stretches": [
+         {"layer": "B.Cu", "points": [[7.0, 39.6], [7.0, 44.9], [5.0, 46.9]]},
+         {"layer": "F.Cu", "points": [[2.8, 46.9]]}
+       ]}
+    ]}
+
+Coordinates are board millimetres in KiCad's frame (y points down). The first
+stretch lists at least two points. Each later stretch starts where the one
+before it ends, so it lists only the points after that junction; repeating the
+junction point is allowed. Where two stretches meet on different layers, each
+net changes layer through one via.
+
+The nets of a guide run side by side in the listed order, from left to right
+as seen walking the guide from its first point to its last, on a board viewed
+from the top. Adjacent nets sit at the smallest legal pitch: half of each
+track width plus the larger of their two net-class clearances. A corner that
+turns by more than 45 degrees gets a chamfer on every net. At a layer change
+the vias stand in a row across the guide at via pitch, and the tracks fan out
+to them; the fan-out needs a straight run on both sides of the junction.
+
+route.py writes each net's guide copper into a staged copy of the input board,
+as input copper of that net, holds it in place for the run, and routes the
+staged copy. The router then connects each net's pads to its guide copper by
+normal routing. When a net's guide copper would come within clearance of
+another net's copper, a pad, a drill, a keep-out or the board edge, that net's
+guide is not laid: the net routes normally and the report gives the place of
+the clash. After the route, guide copper the route leaves unused at an end is
+cut back (trim_loose_ends) and each net is graded (check_followed).
+"""
+
+import json
+import math
+import os
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+Point = Tuple[float, float]
+
+# Added to every pitch so that coordinates rounded by the writer (6 decimals)
+# and float error never put two nets a few nanometres inside their clearance.
+PITCH_MARGIN = 0.001
+# A corner that turns by more than this many degrees is chamfered.
+CHAMFER_TURN_DEG = 46.0
+_EPS = 1e-6
+
+
+class GuidePlanError(ValueError):
+    """The plan file cannot be read or does not have the documented shape."""
+
+
+class GuideGeometryError(ValueError):
+    """A guide's centreline cannot carry its nets (too short a run before a
+    layer change, a reversal). The guide's nets route normally."""
+
+
+@dataclass
+class Stretch:
+    layer: str
+    points: List[Point]
+
+
+@dataclass
+class Guide:
+    name: str
+    nets: List[str]
+    stretches: List[Stretch]
+
+
+@dataclass
+class NetRule:
+    """The sizes a guide lays one net at."""
+    width: float
+    clearance: float
+    via_size: float
+    via_drill: float
+
+
+@dataclass
+class NetCopper:
+    """One net's guide copper: segments as (x1, y1, x2, y2, layer), vias as
+    (x, y). Width and via size come from the net's NetRule."""
+    segments: List[Tuple[float, float, float, float, str]] = field(default_factory=list)
+    vias: List[Point] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Plan file
+# ---------------------------------------------------------------------------
+
+def _point(v, where):
+    if (not isinstance(v, (list, tuple)) or len(v) != 2
+            or not all(isinstance(c, (int, float)) and not isinstance(c, bool)
+                       and math.isfinite(c) for c in v)):
+        raise GuidePlanError(f"{where}: a point is [x, y] in mm, got {v!r}")
+    return (float(v[0]), float(v[1]))
+
+
+def parse_guide_plan(doc) -> List[Guide]:
+    """The guides of a plan document (the parsed JSON). Raises GuidePlanError
+    with the place of the first problem."""
+    if not isinstance(doc, dict) or not isinstance(doc.get('guides'), list) \
+            or not doc['guides']:
+        raise GuidePlanError('a plan is an object with a non-empty "guides" list')
+    guides, seen_nets, seen_names = [], {}, set()
+    for gi, g in enumerate(doc['guides']):
+        where = f"guide {gi + 1}"
+        if not isinstance(g, dict):
+            raise GuidePlanError(f"{where}: a guide is an object")
+        name = g.get('name', f"guide{gi + 1}")
+        if not isinstance(name, str) or not name:
+            raise GuidePlanError(f"{where}: \"name\" is a non-empty string")
+        if name in seen_names:
+            raise GuidePlanError(f"{where}: the name {name!r} is used twice")
+        seen_names.add(name)
+        where = f"guide {name!r}"
+        nets = g.get('nets')
+        if not isinstance(nets, list) or not nets \
+                or not all(isinstance(n, str) and n for n in nets):
+            raise GuidePlanError(f"{where}: \"nets\" is a non-empty list of net names")
+        if len(set(nets)) != len(nets):
+            raise GuidePlanError(f"{where}: a net is listed twice")
+        for n in nets:
+            if n in seen_nets:
+                raise GuidePlanError(f"{where}: net {n!r} is already in guide "
+                                     f"{seen_nets[n]!r}; a net follows one guide")
+            seen_nets[n] = name
+        sts = g.get('stretches')
+        if not isinstance(sts, list) or not sts:
+            raise GuidePlanError(f"{where}: \"stretches\" is a non-empty list")
+        stretches = []
+        for si, s in enumerate(sts):
+            sw = f"{where} stretch {si + 1}"
+            if not isinstance(s, dict):
+                raise GuidePlanError(f"{sw}: a stretch is an object")
+            layer = s.get('layer')
+            if not isinstance(layer, str) or not layer.endswith('.Cu'):
+                raise GuidePlanError(f"{sw}: \"layer\" is a copper layer such as \"F.Cu\"")
+            pts = s.get('points')
+            if not isinstance(pts, list) or not pts:
+                raise GuidePlanError(f"{sw}: \"points\" is a non-empty list of [x, y]")
+            pts = [_point(p, sw) for p in pts]
+            if si == 0 and len(pts) < 2:
+                raise GuidePlanError(f"{sw}: the first stretch needs at least two points")
+            stretches.append(Stretch(layer, pts))
+        guides.append(Guide(name, list(nets), stretches))
+    return guides
+
+
+def load_guide_plan(path: str) -> List[Guide]:
+    try:
+        with open(path, encoding='utf-8') as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError) as e:
+        raise GuidePlanError(f"cannot read the guide plan {path}: {e}") from e
+    return parse_guide_plan(doc)
+
+
+# ---------------------------------------------------------------------------
+# Geometry
+# ---------------------------------------------------------------------------
+
+def _same(a: Point, b: Point) -> bool:
+    return abs(a[0] - b[0]) < _EPS and abs(a[1] - b[1]) < _EPS
+
+
+def _unit(a: Point, b: Point) -> Point:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    L = math.hypot(dx, dy)
+    return (dx / L, dy / L)
+
+
+def _left(d: Point) -> Point:
+    """The left-hand normal of direction d on a board viewed from the top
+    (y down): walking east, left is north (-y)."""
+    return (d[1], -d[0])
+
+
+def _miter(n1: Point, n2: Point, at: Point) -> Point:
+    """The vector that moves a vertex onto both offset lines at unit offset."""
+    dot = n1[0] * n2[0] + n1[1] * n2[1]
+    if dot < -0.999:
+        raise GuideGeometryError(
+            f"the guide turns back on itself at ({at[0]:g}, {at[1]:g})")
+    k = 1.0 / (1.0 + dot)
+    return ((n1[0] + n2[0]) * k, (n1[1] + n2[1]) * k)
+
+
+@dataclass
+class _Vertex:
+    p: Point
+    layer_in: Optional[str]      # layer of the segment that ends here
+    junction: bool = False       # layer change here
+
+
+def centerline(guide: Guide) -> List[_Vertex]:
+    """The guide's centreline as vertices; consecutive duplicates dropped."""
+    verts: List[_Vertex] = []
+    for si, st in enumerate(guide.stretches):
+        pts = list(st.points)
+        if si > 0:
+            if pts and _same(pts[0], verts[-1].p):
+                pts = pts[1:]
+            if not pts:
+                raise GuideGeometryError(
+                    f"stretch {si + 1} has no point after the junction")
+            if st.layer != verts[-1].layer_in:
+                if len(verts) < 2:
+                    raise GuideGeometryError("a layer change at the guide's first point")
+                verts[-1].junction = True
+        for p in pts:
+            if verts and _same(p, verts[-1].p):
+                continue
+            verts.append(_Vertex(p, st.layer if verts else None))
+    if len(verts) < 2:
+        raise GuideGeometryError("the guide has fewer than two distinct points")
+    verts[0].layer_in = None
+    return verts
+
+
+def chamfer(verts: List[_Vertex], size: float) -> List[_Vertex]:
+    """Replace each corner that turns by more than CHAMFER_TURN_DEG (and is no
+    layer change) with two corners `size` mm from it, at most 0.45 of either
+    leg. Offsetting a chamfered centreline gives each net a parallel chamfer."""
+    out = [verts[0]]
+    for i in range(1, len(verts) - 1):
+        a, v, b = verts[i - 1].p, verts[i], verts[i + 1].p
+        d1, d2 = _unit(a, v.p), _unit(v.p, b)
+        turn = math.degrees(math.acos(max(-1.0, min(1.0, d1[0] * d2[0] + d1[1] * d2[1]))))
+        if v.junction or turn <= CHAMFER_TURN_DEG:
+            out.append(v)
+            continue
+        c = min(size, 0.45 * math.dist(a, v.p), 0.45 * math.dist(v.p, b))
+        out.append(_Vertex((v.p[0] - d1[0] * c, v.p[1] - d1[1] * c), v.layer_in))
+        out.append(_Vertex((v.p[0] + d2[0] * c, v.p[1] + d2[1] * c), v.layer_in))
+    out.append(verts[-1])
+    return out
+
+
+def lateral_offsets(rules: List[NetRule]) -> Tuple[List[float], List[float]]:
+    """(track offsets, via offsets) of the nets, left (+) to right (-), centred
+    on the guide. Adjacent tracks keep max(clearance) between their edges;
+    adjacent vias the same between their pads."""
+    def spread(sizes):
+        pos = [0.0]
+        for i in range(1, len(rules)):
+            clr = max(rules[i - 1].clearance, rules[i].clearance)
+            pos.append(pos[-1] + sizes[i - 1] / 2 + sizes[i] / 2 + clr + PITCH_MARGIN)
+        half = pos[-1] / 2
+        return [half - p for p in pos]
+    return (spread([r.width for r in rules]), spread([r.via_size for r in rules]))
+
+
+def fanout_length(rules: List[NetRule]) -> float:
+    """Length of the 45-degree fan-out from track pitch to via pitch."""
+    t, v = lateral_offsets(rules)
+    return max(abs(a - b) for a, b in zip(t, v))
+
+
+def chamfer_size(rules: List[NetRule]) -> float:
+    t, _v = lateral_offsets(rules)
+    return max(abs(o) for o in t) + max(r.width for r in rules) + 0.25
+
+
+def net_paths(verts: List[_Vertex], offset: float, via_offset: float,
+              taper: float) -> Tuple[List[Tuple[str, List[Point]]], List[Point]]:
+    """One net's copper along the centreline at `offset`: runs of points per
+    layer, and the via between consecutive runs. Before and after each layer
+    change the track bends from `offset` to `via_offset` over `taper` mm."""
+    runs: List[Tuple[str, List[Point]]] = []
+    vias: List[Point] = []
+    n = len(verts)
+    cur: List[Point] = []
+    cur_layer = verts[1].layer_in
+    for i, v in enumerate(verts):
+        p = v.p
+        d_in = _unit(verts[i - 1].p, p) if i > 0 else None
+        d_out = _unit(p, verts[i + 1].p) if i < n - 1 else None
+        if i == 0:
+            nl = _left(d_out)
+            cur.append((p[0] + offset * nl[0], p[1] + offset * nl[1]))
+        elif i == n - 1:
+            nl = _left(d_in)
+            cur.append((p[0] + offset * nl[0], p[1] + offset * nl[1]))
+        elif v.junction:
+            n_in, n_out = _left(d_in), _left(d_out)
+            m = _miter(n_in, n_out, p)
+            via = (p[0] + via_offset * m[0], p[1] + via_offset * m[1])
+            cur.append((p[0] - taper * d_in[0] + offset * n_in[0],
+                        p[1] - taper * d_in[1] + offset * n_in[1]))
+            cur.append(via)
+            runs.append((cur_layer, cur))
+            vias.append(via)
+            cur_layer = verts[i + 1].layer_in
+            cur = [via, (p[0] + taper * d_out[0] + offset * n_out[0],
+                         p[1] + taper * d_out[1] + offset * n_out[1])]
+        else:
+            m = _miter(_left(d_in), _left(d_out), p)
+            cur.append((p[0] + offset * m[0], p[1] + offset * m[1]))
+    runs.append((cur_layer, cur))
+    return runs, vias
+
+
+def _check_fanout_room(verts: List[_Vertex], taper: float, reach: float) -> None:
+    """A layer change needs `taper` mm of straight run on both sides, past the
+    offset reach of the neighbouring corners."""
+    for i, v in enumerate(verts):
+        if not v.junction:
+            continue
+        for j in (i - 1, i + 1):
+            seg = math.dist(verts[j].p, v.p)
+            need = taper + (0.0 if j in (0, len(verts) - 1) else reach) + 0.05
+            if verts[j].junction:
+                need += taper
+            if seg < need:
+                raise GuideGeometryError(
+                    f"the layer change at ({v.p[0]:g}, {v.p[1]:g}) needs "
+                    f"{need:.2f} mm of straight run on each side for the via "
+                    f"fan-out; one side has {seg:.2f} mm")
+
+
+def guide_copper(guide: Guide, rules: Dict[str, NetRule]) -> Dict[str, NetCopper]:
+    """The copper of every net of `guide`, before any clearance check.
+    Raises GuideGeometryError when the centreline cannot carry the nets."""
+    rl = [rules[n] for n in guide.nets]
+    offs, voffs = lateral_offsets(rl)
+    taper = fanout_length(rl)
+    verts = chamfer(centerline(guide), chamfer_size(rl))
+    reach = max(abs(o) for o in offs) * 1.5
+    _check_fanout_room(verts, taper, reach)
+    out = {}
+    for net, o, vo in zip(guide.nets, offs, voffs):
+        runs, vias = net_paths(verts, o, vo, taper)
+        nc = NetCopper(vias=list(vias))
+        for layer, pts in runs:
+            for a, b in zip(pts, pts[1:]):
+                if math.dist(a, b) > _EPS:
+                    nc.segments.append((a[0], a[1], b[0], b[1], layer))
+        out[net] = nc
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Clearance against the board
+# ---------------------------------------------------------------------------
+
+class _BoardView:
+    """pcb_data with the guide copper laid so far added, and without zones:
+    a pour is refilled around the routed copper, so it blocks nothing."""
+
+    def __init__(self, base):
+        self._base = base
+        self.segments = list(base.segments)
+        self.vias = list(base.vias)
+        self.zones = []
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+
+def _edge_contours(pcb_data) -> Tuple[List[List[Point]], List[List[Point]]]:
+    """(outer outlines, every Edge.Cuts ring copper keeps clear of)."""
+    bi = pcb_data.board_info
+    rings = [list(r) for r in (getattr(bi, 'board_outlines', None) or []) if len(r) >= 3]
+    if not rings and len(getattr(bi, 'board_outline', None) or []) >= 3:
+        rings = [list(bi.board_outline)]
+    if not rings and getattr(bi, 'board_bounds', None):
+        x0, y0, x1, y1 = bi.board_bounds
+        rings = [[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]]
+    inner = [list(r) for r in (getattr(bi, 'board_edge_contours', None) or []) if len(r) >= 3]
+    return rings, rings + inner
+
+
+def _edge_distance(x1, y1, x2, y2, rings) -> float:
+    from geometry_utils import segment_to_segment_distance
+    best = float('inf')
+    for ring in rings:
+        for a, b in zip(ring, ring[1:] + ring[:1]):
+            best = min(best, segment_to_segment_distance(x1, y1, x2, y2, a[0], a[1], b[0], b[1]))
+    return best
+
+
+def _inside_board(x, y, outer) -> bool:
+    if not outer:
+        return True
+    from obstacle_map import point_in_polygon
+    return any(point_in_polygon(x, y, ring) for ring in outer)
+
+
+def _nearest_foreign(view, net_id, x1, y1, x2, y2, layers, net_names, guide_owner):
+    """A short description of the foreign item nearest to the piece, for the
+    report: what the guide ran into."""
+    from geometry_utils import segment_to_segment_distance, point_to_segment_distance
+    from check_drc import segment_to_pad_copper_distance
+    best, what = float('inf'), None
+    for s in view.segments:
+        if s.net_id == net_id or s.layer not in layers:
+            continue
+        d = segment_to_segment_distance(x1, y1, x2, y2, s.start_x, s.start_y,
+                                        s.end_x, s.end_y) - s.width / 2
+        if d < best:
+            owner = guide_owner.get(id(s))
+            nm = net_names.get(s.net_id, '?')
+            best, what = d, (f"guide copper of {nm} ({owner})" if owner
+                             else f"a track of {nm} on {s.layer}")
+    for v in view.vias:
+        if v.net_id == net_id:
+            continue
+        d = point_to_segment_distance(v.x, v.y, x1, y1, x2, y2) - v.size / 2
+        if d < best:
+            owner = guide_owner.get(id(v))
+            nm = net_names.get(v.net_id, '?')
+            best, what = d, (f"a guide via of {nm} ({owner})" if owner
+                             else f"a via of {nm}")
+    for fp in view.footprints.values():
+        for p in fp.pads:
+            if p.net_id == net_id:
+                continue
+            if not (set(layers) & set(p.layers) or any('*' in L for L in p.layers)):
+                continue
+            d = segment_to_pad_copper_distance(x1, y1, x2, y2, p)
+            if d < best:
+                best, what = d, (f"pad {p.component_ref}.{p.pad_number}"
+                                 f" ({net_names.get(p.net_id) or 'no net'})")
+    return what
+
+
+@dataclass
+class LayResult:
+    """What lay_guides did with each net: one report row per net, and the
+    copper of the nets it laid."""
+    rows: List[dict]
+    copper: Dict[str, NetCopper]
+    rules: Dict[str, NetRule]
+
+
+def lay_guides(guides: List[Guide], pcb_data, *, run_nets, routing_layers,
+               rule_of, net_clearances=None, edge_clearance=0.0,
+               hole_to_hole=0.0, skip_nets=()) -> LayResult:
+    """Decide which nets' guide copper can be laid, in plan order.
+
+    `rule_of(net_name)` gives a net's NetRule. A net is laid only when every
+    piece of its guide copper keeps its clearance to every other net's copper
+    on the board and to the guide copper laid before it, keeps the board-edge
+    clearance, and its vias keep `hole_to_hole` from every drill."""
+    from pcb_modification import _connector_clear
+    from kicad_parser import Segment, Via
+
+    name_to_id = {n.name: nid for nid, n in pcb_data.nets.items()}
+    net_names = {nid: n.name for nid, n in pcb_data.nets.items()}
+    copper_layers = list(getattr(pcb_data.board_info, 'copper_layers', None) or routing_layers)
+    outer, rings = _edge_contours(pcb_data)
+    view = _BoardView(pcb_data)
+    guide_owner = {}
+    rows, laid, rules = [], {}, {}
+    net_clearances = net_clearances or {}
+
+    for g in guides:
+        def row(net, status, detail, **kw):
+            r = {'guide': g.name, 'net': net, 'status': status, 'detail': detail}
+            r.update(kw)
+            rows.append(r)
+
+        missing = [n for n in g.nets if n not in name_to_id]
+        bad_layers = sorted({s.layer for s in g.stretches} - set(routing_layers))
+        if missing or bad_layers:
+            for n in g.nets:
+                row(n, 'invalid',
+                    (f"no net {', '.join(missing)} on the board" if missing else
+                     f"layer {', '.join(bad_layers)} is not a routing layer of this run"))
+            continue
+        try:
+            g_rules = {n: rule_of(n) for n in g.nets}
+            copper = guide_copper(g, g_rules)
+        except GuideGeometryError as e:
+            for n in g.nets:
+                row(n, 'invalid', str(e))
+            continue
+        for net in g.nets:
+            nid = name_to_id[net]
+            if net in skip_nets:
+                row(net, 'dropped', "the run with this guide left the net "
+                    "open, so this run routes it without the guide")
+                continue
+            if net not in run_nets:
+                row(net, 'not_routed', "the net is not in this run's --nets")
+                continue
+            r, nc = g_rules[net], copper[net]
+            clr = net_clearances.get(nid, r.clearance)
+            clash = None
+            for (x1, y1, x2, y2, layer) in nc.segments:
+                if not _connector_clear(x1, y1, x2, y2, r.width, layer, nid, view,
+                                        clr, net_clearances):
+                    clash = (x1, y1, x2, y2, [layer], None)
+                elif _edge_distance(x1, y1, x2, y2, rings) < edge_clearance + r.width / 2 \
+                        or not _inside_board(x1, y1, outer):
+                    clash = (x1, y1, x2, y2, [layer], 'the board edge')
+                if clash:
+                    break
+            if not clash:
+                for (x, y) in nc.vias:
+                    for layer in copper_layers:
+                        if not _connector_clear(x, y, x, y, r.via_size, layer, nid, view,
+                                                clr, net_clearances):
+                            clash = (x, y, x, y, copper_layers, None)
+                            break
+                    if clash:
+                        break
+                    if _edge_distance(x, y, x, y, rings) < edge_clearance + r.via_size / 2:
+                        clash = (x, y, x, y, copper_layers, 'the board edge')
+                        break
+                    hole = _drill_too_close(view, x, y, r.via_drill, hole_to_hole)
+                    if hole:
+                        clash = (x, y, x, y, copper_layers, hole)
+                        break
+            if clash:
+                x1, y1, x2, y2, layers, what = clash
+                if what is None:
+                    what = _nearest_foreign(view, nid, x1, y1, x2, y2, layers,
+                                            net_names, guide_owner) or 'a hole or keep-out'
+                row(net, 'blocked', f"the guide copper would come within clearance "
+                    f"of {what}; the net routes without its guide",
+                    at=[round((x1 + x2) / 2, 3), round((y1 + y2) / 2, 3)])
+                continue
+            for (x1, y1, x2, y2, layer) in nc.segments:
+                s = Segment(start_x=x1, start_y=y1, end_x=x2, end_y=y2,
+                            width=r.width, layer=layer, net_id=nid)
+                view.segments.append(s)
+                guide_owner[id(s)] = g.name
+            for (x, y) in nc.vias:
+                v = Via(x=x, y=y, size=r.via_size, drill=r.via_drill,
+                        layers=[copper_layers[0], copper_layers[-1]], net_id=nid)
+                view.vias.append(v)
+                guide_owner[id(v)] = g.name
+            laid[net] = nc
+            rules[net] = r
+            row(net, 'laid', f"{len(nc.segments)} segment(s), {len(nc.vias)} via(s)")
+    return LayResult(rows, laid, rules)
+
+
+def _drill_too_close(view, x, y, drill, h2h) -> Optional[str]:
+    if h2h <= 0:
+        return None
+    for v in view.vias:
+        if math.hypot(v.x - x, v.y - y) < drill / 2 + (v.drill or 0) / 2 + h2h:
+            return f"the drill of a via at ({v.x:g}, {v.y:g})"
+    for fp in view.footprints.values():
+        for p in fp.pads:
+            if p.drill and p.drill > 0:
+                hx = p.hole_x if getattr(p, 'hole_x', None) is not None else p.global_x
+                hy = p.hole_y if getattr(p, 'hole_y', None) is not None else p.global_y
+                if math.hypot(hx - x, hy - y) < drill / 2 + p.drill / 2 + h2h:
+                    return f"the drill of pad {p.component_ref}.{p.pad_number}"
+    return None
+
+
+def write_staged_board(input_file: str, staged_file: str, lay: LayResult,
+                       pcb_data) -> None:
+    """Write `input_file` plus the laid guide copper to `staged_file`, with
+    the input's sibling project files beside it."""
+    from copy_board import copy_siblings
+    from kicad_writer import add_tracks_and_vias_to_pcb
+    name_to_id = {n.name: nid for nid, n in pcb_data.nets.items()}
+    copper_layers = list(pcb_data.board_info.copper_layers or ['F.Cu', 'B.Cu'])
+    tracks, vias = [], []
+    for net, nc in lay.copper.items():
+        r, nid = lay.rules[net], name_to_id[net]
+        for (x1, y1, x2, y2, layer) in nc.segments:
+            tracks.append({'start': (x1, y1), 'end': (x2, y2), 'width': r.width,
+                           'layer': layer, 'net_id': nid})
+        for (x, y) in nc.vias:
+            vias.append({'x': x, 'y': y, 'size': r.via_size, 'drill': r.via_drill,
+                         'layers': [copper_layers[0], copper_layers[-1]], 'net_id': nid})
+    copy_siblings(input_file, staged_file)
+    if not add_tracks_and_vias_to_pcb(input_file, staged_file, tracks, vias,
+                                      net_id_to_name={nid: n.name for nid, n
+                                                      in pcb_data.nets.items()}):
+        raise RuntimeError(f"could not write the staged board {staged_file}")
+
+
+def hold_guide_copper(lay: LayResult) -> int:
+    """Hold the guide copper in place for the rest of the process
+    (kicad_parser.hold_copper), on every parse of the staged and the routed
+    board: no pass moves it to another layer, rips it, splits it or prunes
+    it. The nets stay routable, rippable and smoothed like any other.
+    Returns how many tracks and vias are held."""
+    from types import SimpleNamespace
+    from kicad_parser import hold_copper
+    items = []
+    for nc in lay.copper.values():
+        for (x1, y1, x2, y2, layer) in nc.segments:
+            items.append(SimpleNamespace(start_x=x1, start_y=y1, end_x=x2, end_y=y2,
+                                         layer=layer))
+        for (x, y) in nc.vias:
+            items.append(SimpleNamespace(x=x, y=y))
+    return hold_copper(items)
+
+
+# ---------------------------------------------------------------------------
+# After the route: did each laid net follow its guide?
+# ---------------------------------------------------------------------------
+
+def net_components(pcb, net_id):
+    """Union-find over the net's tracks, vias and pads. Two items join where
+    their copper overlaps on a shared layer: an end of a track on another
+    track (a T-junction counts), a track on a via, either on a pad. Returns
+    (components as lists of indices into the item list, item list)."""
+    from geometry_utils import point_to_segment_distance
+    from check_drc import segment_to_pad_copper_distance
+    segs = [s for s in pcb.segments if s.net_id == net_id]
+    vias = [v for v in pcb.vias if v.net_id == net_id]
+    pads = [p for fp in pcb.footprints.values() for p in fp.pads if p.net_id == net_id]
+    items = [('seg', s) for s in segs] + [('via', v) for v in vias] + [('pad', p) for p in pads]
+    parent = list(range(len(items)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(a, b):
+        parent[find(a)] = find(b)
+
+    tol = 1e-3
+    ns, nv = len(segs), len(vias)
+    for i, s in enumerate(segs):
+        ends = ((s.start_x, s.start_y), (s.end_x, s.end_y))
+        for j in range(i + 1, ns):
+            t = segs[j]
+            if t.layer != s.layer:
+                continue
+            r = (s.width + t.width) / 2 + tol
+            if any(point_to_segment_distance(x, y, t.start_x, t.start_y, t.end_x, t.end_y) <= r
+                   for (x, y) in ends) or \
+               any(point_to_segment_distance(x, y, s.start_x, s.start_y, s.end_x, s.end_y) <= r
+                   for (x, y) in ((t.start_x, t.start_y), (t.end_x, t.end_y))):
+                union(i, j)
+        for k, v in enumerate(vias):
+            if point_to_segment_distance(v.x, v.y, s.start_x, s.start_y, s.end_x, s.end_y) \
+                    <= v.size / 2 + s.width / 2 + tol:
+                union(i, ns + k)
+        for k, p in enumerate(pads):
+            if s.layer in p.layers or any('*' in L for L in p.layers):
+                if segment_to_pad_copper_distance(s.start_x, s.start_y, s.end_x, s.end_y, p) \
+                        <= s.width / 2 + tol:
+                    union(i, ns + nv + k)
+    for k, v in enumerate(vias):
+        for k2 in range(k + 1, nv):
+            if math.hypot(v.x - vias[k2].x, v.y - vias[k2].y) <= tol:
+                union(ns + k, ns + k2)
+        for m, p in enumerate(pads):
+            if segment_to_pad_copper_distance(v.x, v.y, v.x, v.y, p) <= v.size / 2 + tol:
+                union(ns + k, ns + nv + m)
+    comps = {}
+    for i in range(len(items)):
+        comps.setdefault(find(i), []).append(i)
+    return list(comps.values()), items
+
+
+def _covering(segs, x1, y1, x2, y2, layer, tol=0.002):
+    """The same-net segments that carry the guide segment (x1, y1)-(x2, y2):
+    every sample point along it lies on one of them, on `layer`. A cleanup
+    pass may split a guide segment where a route taps it, so an exact match
+    is not required. None when some sample point lies on no segment."""
+    from geometry_utils import point_to_segment_distance
+    on_layer = [s for s in segs if s.layer == layer]
+    n = max(2, int(math.dist((x1, y1), (x2, y2)) / 0.1) + 1)
+    used = []
+    for i in range(n + 1):
+        t = i / n
+        px, py = x1 + t * (x2 - x1), y1 + t * (y2 - y1)
+        hit = next((s for s in on_layer if point_to_segment_distance(
+            px, py, s.start_x, s.start_y, s.end_x, s.end_y) <= tol), None)
+        if hit is None:
+            return None
+        used.append(hit)
+    return used
+
+
+def check_followed(pcb, lay: LayResult, trimmed=None) -> List[dict]:
+    """Grade each laid net on the routed board `pcb`: 'followed' when all its
+    guide copper is still there, joins the pads of a fully connected net and
+    carries the route from end to end; 'dangling' when an end of it leads
+    nowhere; 'removed' when guide copper is gone; 'open' when the net's pads
+    are not all connected; 'unconnected' when the guide copper is an island
+    apart from the pads; 'unused' when trim_loose_ends took all of it out
+    (`trimmed`: {net: mm} that trim_loose_ends cut back, with `lay` holding
+    the copper left). Returns the report rows, updated."""
+    name_to_id = {n.name: nid for nid, n in pcb.nets.items()}
+    rows = []
+    for r in lay.rows:
+        r = dict(r)
+        if r['status'] != 'laid':
+            rows.append(r)
+            continue
+        net, nc = r['net'], lay.copper[r['net']]
+        nid = name_to_id.get(net)
+        if trimmed and net in trimmed:
+            r['trimmed_mm'] = trimmed[net]
+            if not nc.segments:
+                r['status'] = 'unused'
+                r['detail'] = ("the route connects the net without its guide "
+                               "copper, so the guide copper was taken out")
+                rows.append(r)
+                continue
+        segs = [s for s in pcb.segments if s.net_id == nid]
+        vias = [v for v in pcb.vias if v.net_id == nid]
+        carried = [_covering(segs, *sg) for sg in nc.segments]
+        lost_vias = [p for p in nc.vias
+                     if not any(math.hypot(v.x - p[0], v.y - p[1]) < 0.002 for v in vias)]
+        if not all(carried) or lost_vias:
+            r['status'] = 'removed'
+            r['detail'] = (f"{sum(1 for c in carried if not c)} of {len(carried)} guide "
+                           f"segment(s) and {len(lost_vias)} of {len(nc.vias)} guide "
+                           f"via(s) are not on the routed board")
+            rows.append(r)
+            continue
+        comps, items = net_components(pcb, nid)
+        comp_of = {}
+        for ci, comp in enumerate(comps):
+            for i in comp:
+                comp_of[id(items[i][1])] = ci
+        pad_comps = {comp_of[id(o)] for k, o in items if k == 'pad'}
+        guide_comps = {comp_of[id(s)] for c in carried for s in c}
+        if len(pad_comps) > 1:
+            r['status'] = 'open'
+            r['detail'] = (f"the net's pads are in {len(pad_comps)} separate "
+                           f"pieces after routing")
+        elif not guide_comps <= pad_comps:
+            r['status'] = 'unconnected'
+            r['detail'] = "the guide copper is not connected to the net's pads"
+        else:
+            loose = _loose_ends(pcb, nid, nc, lay.rules[net], carried)
+            if loose:
+                r['status'] = 'dangling'
+                r['detail'] = ("the route leaves the guide copper unused past "
+                               + ", ".join(f"({x:g}, {y:g})" for x, y in loose)
+                               + "; KiCad reports that end as a dangling track")
+            else:
+                r['status'] = 'followed'
+                r['detail'] = (f"{len(nc.segments)} guide segment(s), "
+                               f"{len(nc.vias)} via(s) in use")
+        rows.append(r)
+    return rows
+
+
+def _loose_ends(pcb, nid, nc: NetCopper, rule: NetRule, carried) -> List[Point]:
+    """The ends of the net's guide copper that no other copper of the net
+    and no pad touches: the route did not use the guide up to there."""
+    from geometry_utils import point_to_segment_distance
+    from check_drc import segment_to_pad_copper_distance
+    if not nc.segments:
+        return []
+    guide_ids = {id(s) for c in carried for s in c}
+    ends = [nc.segments[0][:2] + (nc.segments[0][4],),
+            nc.segments[-1][2:4] + (nc.segments[-1][4],)]
+    half, tol = rule.width / 2, 1e-3
+    out = []
+    for (x, y, layer) in ends:
+        touched = any(
+            s.layer == layer and id(s) not in guide_ids
+            and point_to_segment_distance(x, y, s.start_x, s.start_y, s.end_x, s.end_y)
+            <= half + s.width / 2 + tol
+            for s in pcb.segments if s.net_id == nid)
+        touched = touched or any(
+            math.hypot(v.x - x, v.y - y) <= half + v.size / 2 + tol
+            for v in pcb.vias if v.net_id == nid)
+        touched = touched or any(
+            (layer in p.layers or any('*' in L for L in p.layers))
+            and segment_to_pad_copper_distance(x, y, x, y, p) <= half + tol
+            for fp in pcb.footprints.values() for p in fp.pads if p.net_id == nid)
+        if not touched:
+            out.append((round(x, 3), round(y, 3)))
+    return out
+
+
+def trim_loose_ends(pcb, lay: LayResult):
+    """Cut back guide copper that the route leaves unused at either end of a
+    net's guide: from a loose end, up to the first place where other copper
+    of the net, a via or a pad meets it. Returns (segments to remove, vias to
+    remove, tracks to add as kicad_writer dicts, {net: mm trimmed},
+    {net: the NetCopper left}), all against the routed board `pcb`. A net
+    whose guide copper is not all on the board, or that nothing meets at
+    all, is left alone."""
+    from geometry_utils import point_to_segment_distance
+    from check_drc import segment_to_pad_copper_distance
+    name_to_id = {n.name: nid for nid, n in pcb.nets.items()}
+    rm_segs, rm_vias, add, trimmed, left = [], [], [], {}, {}
+    tol = 1e-3
+    for net, nc in lay.copper.items():
+        nid, rule = name_to_id.get(net), lay.rules[net]
+        segs = [s for s in pcb.segments if s.net_id == nid]
+        vias = [v for v in pcb.vias if v.net_id == nid]
+        pads = [p for fp in pcb.footprints.values() for p in fp.pads if p.net_id == nid]
+        carried = [_covering(segs, *sg) for sg in nc.segments]
+        if not nc.segments or not all(carried):
+            continue
+        guide_seg_ids = {id(s) for c in carried for s in c}
+        gvia = [next((v for v in vias if math.hypot(v.x - x, v.y - y) < 0.002), None)
+                for (x, y) in nc.vias]
+        if not all(gvia):
+            continue
+        gvia_ids = {id(v) for v in gvia}
+        others = [s for s in segs if id(s) not in guide_seg_ids]
+        o_vias = [v for v in vias if id(v) not in gvia_ids]
+        half = rule.width / 2
+
+        def contacts(x1, y1, x2, y2, layer):
+            """Params t in [0, 1] along the piece where other copper meets it."""
+            dx, dy = x2 - x1, y2 - y1
+            L2 = dx * dx + dy * dy or 1e-12
+
+            def par(px, py):
+                return max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / L2))
+            ts = []
+            for s in others:
+                if s.layer != layer:
+                    continue
+                r = half + s.width / 2 + tol
+                for (px, py) in ((s.start_x, s.start_y), (s.end_x, s.end_y)):
+                    if point_to_segment_distance(px, py, x1, y1, x2, y2) <= r:
+                        ts.append(par(px, py))
+                # a track laid along the guide past its end overlaps it there
+                for (px, py), tt in (((x1, y1), 0.0), ((x2, y2), 1.0)):
+                    if point_to_segment_distance(px, py, s.start_x, s.start_y,
+                                                 s.end_x, s.end_y) <= r:
+                        ts.append(tt)
+            for v in o_vias:
+                if point_to_segment_distance(v.x, v.y, x1, y1, x2, y2) <= half + v.size / 2 + tol:
+                    ts.append(par(v.x, v.y))
+            for p in pads:
+                if (layer in p.layers or any('*' in L for L in p.layers)) and \
+                        segment_to_pad_copper_distance(x1, y1, x2, y2, p) <= half + tol:
+                    ts.append(par(p.global_x, p.global_y))
+            return ts
+
+        def via_met(v):
+            return any(math.hypot(px - v.x, py - v.y) <= v.size / 2 + s.width / 2 + tol
+                       for s in others for (px, py) in ((s.start_x, s.start_y), (s.end_x, s.end_y))) \
+                or any(segment_to_pad_copper_distance(v.x, v.y, v.x, v.y, p) <= v.size / 2 + tol
+                       for p in pads)
+
+        # the guide as pieces in order, each with the via that follows it
+        order = list(range(len(nc.segments)))
+        via_after = {}
+        for k, (x, y) in enumerate(nc.vias):
+            for i in order[:-1]:
+                if math.hypot(nc.segments[i][2] - x, nc.segments[i][3] - y) < 1e-6:
+                    via_after[i] = gvia[k]
+        removed_i, cuts, cut_len, net_vias = set(), {}, 0.0, []
+        for direction in (1, -1):
+            seq = order if direction == 1 else order[::-1]
+            for pos, i in enumerate(seq):
+                x1, y1, x2, y2, layer = nc.segments[i]
+                if direction == -1:
+                    x1, y1, x2, y2 = x2, y2, x1, y1
+                ts = contacts(x1, y1, x2, y2, layer)
+                if ts:
+                    tm = min(ts)
+                    if tm > 1e-6:
+                        cuts.setdefault(i, []).append((direction, tm))
+                        cut_len += tm * math.dist((x1, y1), (x2, y2))
+                    break
+                removed_i.add(i)
+                cut_len += math.dist((x1, y1), (x2, y2))
+                v = via_after.get(i if direction == 1 else (seq[pos + 1] if pos + 1 < len(seq) else None))
+                if v is not None:
+                    if via_met(v):
+                        break
+                    net_vias.append(v)
+            else:
+                removed_i, cuts = set(), {}     # nothing meets the guide
+                break
+        if not removed_i and not cuts:
+            continue
+        rm_vias.extend(net_vias)
+        kept = NetCopper(vias=[p for p, v in zip(nc.vias, gvia) if v not in net_vias])
+        pieces = {i: sg for i, sg in enumerate(nc.segments) if i not in removed_i}
+        seen = {id(s) for s in rm_segs}
+        for i in sorted(removed_i | set(cuts)):
+            for s in carried[i]:
+                if id(s) not in seen:
+                    seen.add(id(s))
+                    rm_segs.append(s)
+            if i in removed_i:
+                continue
+            x1, y1, x2, y2, layer = nc.segments[i]
+            a, b = (x1, y1), (x2, y2)
+            for direction, tm in cuts[i]:
+                if direction == 1:
+                    a = (x1 + tm * (x2 - x1), y1 + tm * (y2 - y1))
+                else:
+                    b = (x2 + tm * (x1 - x2), y2 + tm * (y1 - y2))
+            if math.dist(a, b) > _EPS:
+                add.append({'start': a, 'end': b, 'width': rule.width,
+                            'layer': layer, 'net_id': nid})
+                pieces[i] = (a[0], a[1], b[0], b[1], layer)
+            else:
+                del pieces[i]
+        kept.segments = [pieces[i] for i in sorted(pieces)]
+        trimmed[net] = round(cut_len, 3)
+        left[net] = kept
+    return rm_segs, rm_vias, add, trimmed, left
+
+
+def staged_path_for(output_file: str, input_file: str) -> str:
+    """Where the staged board goes: beside the output, else beside the input."""
+    base = output_file if output_file else input_file
+    stem = base[:-len('.kicad_pcb')] if base.endswith('.kicad_pcb') else os.path.splitext(base)[0]
+    return stem + '.guide-plan-in.kicad_pcb'

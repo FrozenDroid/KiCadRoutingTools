@@ -1114,6 +1114,57 @@ Notes:
   non-overlap, flag-off regression, never-blocks-routing, spacing subdivision, and a real
   bundled board (`kicad_files/lvds_converter_dualclk.kicad_pcb`) with a `User.1` guide.
 
+### Guide Plan Options (planned bundles)
+
+`--guide-plan plan.json` lays a routing plan as copper before the router runs. Each guide
+lists its nets in order and a path of stretches, each on one copper layer, with waypoints in
+mm. The nets run side by side in that order at the smallest legal pitch (half of each track
+width plus the larger net-class clearance), every corner sharper than 45 degrees gets a
+chamfer on every net, and where two stretches meet on different layers the nets fan out at
+45 degrees to a row of vias. The router then connects each net's pads to its guide copper by
+normal routing, smoothing and chamfers included. Supported by `route.py` only.
+
+```json
+{"guides": [
+  {"name": "usb-cc", "nets": ["USB_CC2", "USB_CC1"],
+   "stretches": [{"layer": "B.Cu", "points": [[7.0, 39.6], [7.0, 44.9], [5.0, 46.9], [2.8, 46.9]]}]},
+  {"name": "pd-i2c", "nets": ["PD_SCL", "PD_SDA"],
+   "stretches": [{"layer": "F.Cu", "points": [[7.9, 56.9], [7.9, 57.3]]},
+                 {"layer": "In2.Cu", "points": [[7.9, 58.0], [7.6, 58.3], [7.6, 70.0]]}]}
+]}
+```
+
+- Coordinates are KiCad's (y points down). A later stretch starts where the one before it
+  ends, so it lists only the points after that junction.
+- The nets are listed from left to right as seen walking the guide from its first point
+  to its last on the board viewed from the top.
+- A layer change needs a straight run on both sides for the fan-out; a guide whose
+  centreline cannot carry its nets is reported `invalid`.
+- To bring an inner-layer bundle to pads on an outer layer, end it with a short stretch on
+  the outer layer: the vias then stand in a row at the junction.
+- A net follows one guide. A `--power-nets` net, or a net outside `--nets`, is not laid.
+
+Each net's guide copper is checked against the board before it is laid: another net's
+copper, pad or drill within clearance, a keep-out, or the board edge leaves that net's
+guide out (`blocked`, with the place), and the net routes normally. The laid copper is held
+in place for the run: no pass moves it to another layer, rips it or re-bends it. After the
+route, guide copper the route leaves unused at an end is cut back to where the route meets
+it, and each net is graded on the written board:
+
+| Status | Meaning |
+|--------|---------|
+| `followed` | the guide copper carries the net's route from end to end |
+| `dangling` | an end of the guide copper still leads nowhere |
+| `unused` | the route connects the net without the guide, so its copper was taken out |
+| `open` / `unconnected` | the net's pads are not all joined, or the guide copper is apart from them |
+| `removed` | guide copper is missing from the written board |
+| `blocked` / `invalid` / `not_routed` | the guide was not laid (see above) |
+
+When a guided net ends `open` or `unconnected`, `route.py` routes once more without those
+nets' guides and ships that board when it leaves no more nets open. `--json-out` carries the
+rows under `guide_plan`, and the console prints `JSON_GUIDE_PLAN`. Tested by
+`tests/test_guide_plan.py`.
+
 ### Keepout Zone Options
 
 Draw one or more closed polygons (`gr_poly`) or rectangles (`gr_rect`) on a User layer in KiCad,

@@ -841,10 +841,38 @@ class Segment:
     held_by: str = ""
 
 
+#: Copper held in place for the whole process by geometry, so the hold
+#: survives every re-parse of the board (--guide-plan's guide copper, see
+#: hold_copper). Keys from _copper_key.
+_HELD_COPPER_KEYS: set = set()
+
+
+def _copper_key(item):
+    if hasattr(item, 'start_x'):
+        a = (round(item.start_x * 1e4), round(item.start_y * 1e4))
+        b = (round(item.end_x * 1e4), round(item.end_y * 1e4))
+        return ('s', item.layer) + (a + b if a <= b else b + a)
+    return ('v', round(item.x * 1e4), round(item.y * 1e4))
+
+
+def hold_copper(items) -> int:
+    """Hold these tracks and vias (anything with Segment's or Via's geometry
+    fields) for the rest of the process: is_immutable_copper is True for any
+    copper of the same layer and position on any parse of any board. Unlike
+    `locked`, the hold leaves the net routable and rippable (a rip takes the
+    net's other copper) and its other copper smoothed. Returns the count."""
+    keys = {_copper_key(i) for i in items}
+    _HELD_COPPER_KEYS.update(keys)
+    return len(keys)
+
+
 def is_immutable_copper(item) -> bool:
     """True for a track or via no pass may move, rewrite or remove: KiCad-
-    locked copper (#1261) or copper a `sense:` group holds (#1279)."""
-    return bool(getattr(item, 'locked', False) or getattr(item, 'held_by', ''))
+    locked copper (#1261), copper a `sense:` group holds (#1279), or copper
+    held by hold_copper (--guide-plan)."""
+    if getattr(item, 'locked', False) or getattr(item, 'held_by', ''):
+        return True
+    return bool(_HELD_COPPER_KEYS) and _copper_key(item) in _HELD_COPPER_KEYS
 
 
 @dataclass

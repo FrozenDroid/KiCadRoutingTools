@@ -6320,6 +6320,7 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
 
             candidates = [s for s in net_segs
                           if not getattr(s, 'graphic', False)
+                          and not _locked(s)   # #1261: held copper is never re-bent
                           and (not keep_input_copper or id(s) in routed_seg_result)
                           and math.hypot(s.end_x - s.start_x, s.end_y - s.start_y) > 1e-6]
             if len(candidates) < 2:
