@@ -21,7 +21,8 @@
     and the --json-out document reports it; a guide over another net's pad
     is reported blocked and its net routes without it; a guide off the route
     is taken out; a guide that leaves its nets open on a small board is
-    dropped by a second route, which ships.
+    dropped by a second route, which ships; a guide along its net's own
+    input track is followed, and the track ships as it was.
 
     python3 tests/test_guide_plan.py          # needs the built grid_router
 """
@@ -362,7 +363,7 @@ def _route(tmp, plan, nets):
     return out, doc, r.stdout
 
 
-def _wall_board(path):
+def _wall_board(path, extra=""):
     """20 x 12 mm, nets A and B each with a pad near the top and one near the
     bottom edge, on F.Cu."""
     def fp(ref, x, y, nid, net):
@@ -374,7 +375,7 @@ def _wall_board(path):
     body = (fp("PA1", 5, 2, 1, "A") + fp("PA2", 5, 10, 1, "A")
             + fp("PB1", 15, 2, 2, "B") + fp("PB2", 15, 10, 2, "B")
             + ' (gr_rect (start 0 0) (end 20 12) (stroke (width 0.1) (type solid)) '
-              '(fill none) (layer "Edge.Cuts"))\n')
+              '(fill none) (layer "Edge.Cuts"))\n' + extra)
     with open(path, "w") as fh:
         fh.write('(kicad_pcb (version 20240108) (generator "pcbnew") '
                  '(general (thickness 1.6))\n (paper "A4")\n'
@@ -410,6 +411,37 @@ def test_guide_that_leaves_its_nets_open_is_dropped_by_a_second_route():
         assert json.loads(line[len("JSON_GUIDE_PLAN: "):]) == gp     # console = --json-out
         assert _connected(out, ["A", "B"])
         assert not [f for f in os.listdir(tmp) if "guide-plan" in f]
+
+
+@pytest.mark.integration
+def test_guide_along_the_nets_own_track_leaves_that_track_as_it_was():
+    # A already has a track from its top pad to (5, 4); the guide starts on
+    # it and runs on to near the bottom pad, so the route only adds the last
+    # step and the guide copper is in use from end to end
+    with tempfile.TemporaryDirectory() as tmp:
+        board, out, js = (os.path.join(tmp, f) for f in ("b.kicad_pcb", "out.kicad_pcb",
+                                                         "out.json"))
+        track = ('(segment (start 5 2) (end 5 4) (width 0.25) (layer "F.Cu") (net 1) '
+                 '(uuid "00000000-0000-0000-0000-00000000a001"))')
+        _wall_board(board, extra=" " + track + "\n")
+        plan = os.path.join(tmp, "plan.json")
+        with open(plan, "w") as fh:
+            json.dump({"guides": [{"name": "on-track", "nets": ["A"], "stretches": [
+                {"layer": "F.Cu", "points": [[5, 3], [5, 9]]}]}]}, fh)
+        r = subprocess.run([sys.executable, "py_router/route.py", board, out, "--nets", "A",
+                            "--track-width", "0.25", "--clearance", "0.2", "--via-size", "0.6",
+                            "--via-drill", "0.3", "--layers", "F.Cu", "--keep-input-copper",
+                            "--board-edge-clearance", "0.5", "--guide-plan", plan,
+                            "--json-out", js], cwd=ROOT, capture_output=True, text=True,
+                           timeout=900)
+        assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+        with open(js) as fh:
+            gp = json.load(fh)["guide_plan"]
+        (row,) = gp["nets"]
+        assert row["status"] == "followed" and "first_run" not in gp, gp   # no second route
+        with open(out) as fh:
+            assert track in fh.read()                   # the input track, byte for byte
+        assert _connected(out, ["A"])
 
 
 def _connected(board, nets):

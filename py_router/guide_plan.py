@@ -6,9 +6,9 @@ A plan is a JSON file::
     {"guides": [
       {"name": "usb-cc",
        "nets": ["USB_CC2", "USB_CC1"],
-       "pitch": 0.45,
+       "pitch": 0.4,
        "stretches": [
-         {"layer": "B.Cu", "points": [[7.0, 39.6], [7.0, 44.9], [5.0, 46.9], [3.5, 46.9]]},
+         {"layer": "B.Cu", "points": [[7.05, 39.6], [7.05, 44.9], [5.05, 46.9], [3.5, 46.9]]},
          {"layer": "F.Cu", "points": [[1.0, 46.9]]}
        ]}
     ]}
@@ -816,7 +816,8 @@ def _covering(segs, x1, y1, x2, y2, layer, tol=0.002):
     return used
 
 
-def check_followed(pcb, lay: LayResult, trimmed=None) -> List[dict]:
+def check_followed(pcb, lay: LayResult, trimmed=None,
+                   keep=lambda item: False) -> List[dict]:
     """Grade each laid net on the routed board `pcb`: 'followed' when all its
     guide copper is still there, joins the pads of a fully connected net and
     carries the route from end to end; 'dangling' when an end of it leads
@@ -824,7 +825,8 @@ def check_followed(pcb, lay: LayResult, trimmed=None) -> List[dict]:
     are not all connected; 'unconnected' when the guide copper is an island
     apart from the pads; 'unused' when trim_loose_ends took all of it out
     (`trimmed`: {net: mm} that trim_loose_ends cut back, with `lay` holding
-    the copper left). Returns the report rows, updated."""
+    the copper left). Copper that `keep` accepts (input copper) is never
+    guide copper. Returns the report rows, updated."""
     name_to_id = {n.name: nid for nid, n in pcb.nets.items()}
     rows = []
     for r in lay.rows:
@@ -857,8 +859,8 @@ def check_followed(pcb, lay: LayResult, trimmed=None) -> List[dict]:
                                    "copper, so the guide copper was taken out")
                 rows.append(r)
                 continue
-        segs = [s for s in pcb.segments if s.net_id == nid]
-        vias = [v for v in pcb.vias if v.net_id == nid]
+        segs = [s for s in pcb.segments if s.net_id == nid and not keep(s)]
+        vias = [v for v in pcb.vias if v.net_id == nid and not keep(v)]
         carried = [_covering(segs, *sg) for sg in nc.segments]
         lost_vias = [p for p in nc.vias
                      if not any(math.hypot(v.x - p[0], v.y - p[1]) < 0.002 for v in vias)]
@@ -930,14 +932,16 @@ def _loose_ends(pcb, nid, nc: NetCopper, rule: NetRule, carried) -> List[Point]:
     return out
 
 
-def trim_loose_ends(pcb, lay: LayResult):
+def trim_loose_ends(pcb, lay: LayResult, keep=lambda item: False):
     """Cut back guide copper that the route leaves unused at either end of a
     net's guide: from a loose end, up to the first place where other copper
     of the net, a via or a pad meets it. Returns (segments to remove, vias to
     remove, tracks to add as kicad_writer dicts, {net: mm trimmed},
     {net: the NetCopper left}), all against the routed board `pcb`. Guide
     copper that nothing meets is taken out whole. A net whose guide copper is
-    not all on the board is left alone."""
+    not all on the board is left alone. Copper that `keep` accepts (input
+    copper) is never guide copper: it can meet the guide like route copper,
+    and it is never removed."""
     from geometry_utils import point_to_segment_distance
     from check_drc import segment_to_pad_copper_distance
     name_to_id = {n.name: nid for nid, n in pcb.nets.items()}
@@ -948,11 +952,12 @@ def trim_loose_ends(pcb, lay: LayResult):
         segs = [s for s in pcb.segments if s.net_id == nid]
         vias = [v for v in pcb.vias if v.net_id == nid]
         pads = [p for fp in pcb.footprints.values() for p in fp.pads if p.net_id == nid]
-        carried = [_covering(segs, *sg) for sg in nc.segments]
+        carried = [_covering([s for s in segs if not keep(s)], *sg) for sg in nc.segments]
         if not nc.segments or not all(carried):
             continue
         guide_seg_ids = {id(s) for c in carried for s in c}
-        gvia = [next((v for v in vias if math.hypot(v.x - x, v.y - y) < 0.002), None)
+        gvia = [next((v for v in vias if not keep(v)
+                      and math.hypot(v.x - x, v.y - y) < 0.002), None)
                 for (x, y) in nc.vias]
         if not all(gvia):
             continue
@@ -1252,7 +1257,7 @@ def tidy_guide_ends(pcb, lay: LayResult, net_clearances=None, keep=lambda item: 
             if L < 4 * tol:
                 continue
             u = ((x2 - x1) / L, (y2 - y1) / L)
-            g = next((s for s in segs if s.layer == layer and (
+            g = next((s for s in segs if s.layer == layer and not keep(s) and (
                 (at(s, inner)[0] and at(s, end)[1]) or (at(s, inner)[1] and at(s, end)[0]))),
                 None)
             if g is None:

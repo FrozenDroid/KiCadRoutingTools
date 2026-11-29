@@ -1127,11 +1127,11 @@ normal routing, smoothing and chamfers included. Supported by `route.py` only.
 
 ```json
 {"guides": [
-  {"name": "usb-cc", "nets": ["USB_CC2", "USB_CC1"], "pitch": 0.45,
-   "stretches": [{"layer": "B.Cu", "points": [[7.0, 39.6], [7.0, 44.9], [5.0, 46.9], [2.8, 46.9]]}]},
-  {"name": "pd-i2c", "nets": ["PD_SCL", "PD_SDA"],
+  {"name": "usb-cc", "nets": ["USB_CC2", "USB_CC1"], "pitch": 0.4,
+   "stretches": [{"layer": "B.Cu", "points": [[7.05, 39.6], [7.05, 44.9], [5.05, 46.9], [2.8, 46.9]]}]},
+  {"name": "pd-i2c", "nets": ["PD_SCL", "PD_SDA"], "pitch": 0.7,
    "stretches": [{"layer": "F.Cu", "points": [[7.9, 56.9], [7.9, 57.3]]},
-                 {"layer": "In2.Cu", "points": [[7.9, 58.0], [7.6, 58.3], [7.6, 70.0]]}]}
+                 {"layer": "In2.Cu", "points": [[7.9, 58.0], [7.35, 58.55], [7.35, 70.0]]}]}
 ]}
 ```
 
@@ -1161,7 +1161,8 @@ it, together with route copper that led only to the part cut away. Where the rou
 guide end from a routing-grid point, the short step from that point to the end goes when the
 route's next track runs through the point level with it on the guide; the route then starts
 there. A turn of up to 90 degrees there gets a chamfer where that keeps
-clearance. Each net
+clearance. Copper of the input board stays as it is, also where a guide lies along it; it
+counts as route copper that meets the guide. Each net
 is then graded on the written board:
 
 | Status | Meaning |

@@ -11329,7 +11329,8 @@ def _finish_guide_plan(args, rc: int, stage: dict) -> int:
     board = parse_kicad_pcb(out)
     src = parse_kicad_pcb(args.input_file)
     input_keys = {_copper_key(c) for c in list(src.segments) + list(src.vias)}
-    rm_segs, rm_vias, add, trimmed, left = trim_loose_ends(board, lay)
+    rm_segs, rm_vias, add, trimmed, left = trim_loose_ends(
+        board, lay, keep=lambda c: _copper_key(c) in input_keys)
     if trimmed:
         # guide copper the route leaves unused at an end is a dangling track,
         # and so is route copper that led only to a part cut away
@@ -11352,12 +11353,13 @@ def _finish_guide_plan(args, rc: int, stage: dict) -> int:
         from guide_plan import NetCopper, _covering
         ids = {n.name: nid for nid, n in board.nets.items()}
         for net, nc in left.items():
-            segs = [s for s in board.segments if s.net_id == ids.get(net)]
+            segs = [s for s in board.segments if s.net_id == ids.get(net)
+                    and _copper_key(s) not in input_keys]
             on = [sg for sg in nc.segments if _covering(segs, *sg)]
             gone = sum(math.dist(sg[:2], sg[2:4]) for sg in nc.segments if sg not in on)
             vias = [p for p in nc.vias if any(
                 v.net_id == ids.get(net) and math.hypot(v.x - p[0], v.y - p[1]) < 0.002
-                for v in board.vias)]
+                and _copper_key(v) not in input_keys for v in board.vias)]
             left[net] = NetCopper(segments=on, vias=vias if on else [])
             trimmed[net] = round(trimmed[net] + gone, 3)
         lay.copper.update(left)
@@ -11390,7 +11392,7 @@ def _finish_guide_plan(args, rc: int, stage: dict) -> int:
             except Exception as _e:                              # noqa: BLE001
                 print(f"  (--write-fill after the guide cut-back skipped: {_e})")
             board = parse_kicad_pcb(out)
-    rows = check_followed(board, lay, trimmed)
+    rows = check_followed(board, lay, trimmed, keep=lambda c: _copper_key(c) in input_keys)
     record = {'plan': os.path.abspath(args.guide_plan), 'nets': rows}
     bad = sorted(r['net'] for r in rows if r['status'] in ('open', 'unconnected'))
     child_run = bool(os.environ.get('KICAD_GUIDE_PLAN_RETRY_CHILD')
