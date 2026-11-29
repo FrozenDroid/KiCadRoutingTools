@@ -11079,15 +11079,36 @@ def _split_plane_exit(rec, rc: int, quick: int = 0) -> int:
     return PLANE_SPLIT_EXIT
 
 
+def _parent_death_kill():
+    """A preexec_fn (Linux) that has the kernel SIGKILL the child when this
+    process dies, also when no handler of ours runs (SIGKILL, a crash)."""
+    import ctypes
+    import signal
+    libc = ctypes.CDLL(None, use_errno=True)
+    parent = os.getpid()
+
+    def preexec():
+        libc.prctl(1, int(signal.SIGKILL), 0, 0, 0)     # PR_SET_PDEATHSIG
+        if os.getppid() != parent:     # the parent died before the prctl
+            os.kill(os.getpid(), signal.SIGKILL)
+    return preexec
+
+
 def _popen_group(cmd, **kwargs):
     """subprocess.Popen of `cmd` in a process group of its own, so that
-    _kill_group stops its kicad-cli and other children with it."""
+    _kill_group stops its kicad-cli and other children with it. On Linux the
+    child also dies with this process (PR_SET_PDEATHSIG)."""
     import subprocess
     if os.name == 'nt':
         kwargs['creationflags'] = (kwargs.get('creationflags', 0)
                                    | subprocess.CREATE_NEW_PROCESS_GROUP)
     else:
         kwargs['start_new_session'] = True
+        if sys.platform.startswith('linux'):
+            try:
+                kwargs.setdefault('preexec_fn', _parent_death_kill())
+            except OSError:
+                pass
     return subprocess.Popen(cmd, **kwargs)
 
 
@@ -11114,6 +11135,57 @@ def _kill_group(proc) -> None:
     proc.wait()
 
 
+def _run_child_group(cmd, timeout: float, on_line, env=None):
+    """Run `cmd` in a process group of its own (_popen_group), handing each
+    line of its output to `on_line`. Returns (exit code, timed out).
+
+    The group is stopped (_kill_group) when `timeout` (s) passes, when this
+    process raises, and when it gets SIGTERM or SIGHUP: a new session does
+    not get the signals that a harness timeout, timeout(1) or a closed
+    terminal send this process or its group. While the child runs, those
+    signals raise SystemExit(128 + signal), so the cleanup runs; the earlier
+    handlers come back afterwards."""
+    import signal
+    import subprocess
+    import threading
+
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    old = {}
+    proc = None
+    timed_out = False
+    try:
+        for name in ('SIGTERM', 'SIGHUP'):
+            sig = getattr(signal, name, None)
+            if sig is not None:
+                try:
+                    old[sig] = signal.signal(sig, stop)
+                except ValueError:       # not the main thread: no handler
+                    pass
+        proc = _popen_group(cmd, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+
+        def pump():
+            for line in proc.stdout:
+                on_line(line.rstrip('\n'))
+
+        reader = threading.Thread(target=pump, daemon=True)
+        reader.start()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_group(proc)
+        reader.join(timeout=30)
+        return proc.returncode, timed_out
+    finally:
+        if proc is not None and proc.poll() is None:
+            _kill_group(proc)
+        for sig, handler in old.items():
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)
+
+
 def _retry_plane_cut(args, rc: int) -> int:
     """#277: when this run's tracks cut a plane net it routes (the plane
     finalize joined regions, the oracle had links, or a pour net ships
@@ -11129,13 +11201,14 @@ def _retry_plane_cut(args, rc: int) -> int:
     Off with KICAD_PLANE_CUT_RETRY=0, and for --ordering other than mps,
     --mps-reverse-rounds, --preview, --skip-routing, --quick (no plane
     finalize to cut a plane), an output that is the input file, and a run
-    without a final re-grade (nothing to compare the child against: a
-    checkpoint stop, a run with no summary). KICAD_PLANE_CUT_RETRY_TIMEOUT
+    without a final re-grade or a pre-finalize board (nothing to compare
+    the child against: a checkpoint stop, a run with no summary,
+    KICAD_PLANE_FINALIZE=0). KICAD_PLANE_CUT_RETRY_TIMEOUT
     (s) bounds the child; the default is three times this run's time, at
-    least 300 s. A child that runs past it is stopped with its process
-    group, kicad-cli included."""
+    least 300 s. A child that runs past it, or that runs when this process
+    gets SIGTERM or SIGHUP, is stopped with its process group, kicad-cli
+    included (_run_child_group)."""
     import glob
-    import threading
     out = os.path.abspath(args.output_file) if args.output_file else ''
     quick = int(getattr(args, 'quick', 0) or 0)
     child_run = bool(os.environ.get('KICAD_PLANE_CUT_RETRY_CHILD'))
@@ -11154,6 +11227,12 @@ def _retry_plane_cut(args, rc: int) -> int:
         print("Plane cut (#277): the plane finalize joined regions or the "
               "oracle had links, but no final re-grade ran, so there is no "
               "grade to compare an order retry against; no retry.")
+        want = False
+    if want and 'pre_finalize' not in _PLANE_CUT:
+        print("Plane cut (#277): no board from before the plane finalize was "
+              "stored (KICAD_PLANE_FINALIZE=0, or it could not be read), so "
+              "the plane-repair items cannot be counted to compare an order "
+              "retry against; no retry.")
         want = False
     if (want or child_run) and out and os.path.isfile(out):
         rec = _plane_cut_record(args, rc, copper=True)
@@ -11196,30 +11275,18 @@ def _retry_plane_cut(args, rc: int) -> int:
           f"turns this off)...", flush=True)
     env = dict(os.environ, KICAD_PLANE_CUT_RETRY_CHILD='1')
     lines, held_min, child, timed_out, kept = [], [], None, False, False
-    proc = None
+    returncode = None
+
+    def on_line(line):
+        lines.append(line)
+        if line.startswith('JSON_SUMMARY_MIN: '):
+            held_min.append(line)
+        print(f"  [retry] {line}", flush=True)
+
     try:
-        import subprocess
-        proc = _popen_group(
-            [sys.executable, os.path.abspath(__file__)] + argv, env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            bufsize=1)
-
-        def pump():
-            for line in proc.stdout:
-                line = line.rstrip('\n')
-                lines.append(line)
-                if line.startswith('JSON_SUMMARY_MIN: '):
-                    held_min.append(line)
-                print(f"  [retry] {line}", flush=True)
-
-        reader = threading.Thread(target=pump, daemon=True)
-        reader.start()
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_group(proc)
-        reader.join(timeout=30)
+        returncode, timed_out = _run_child_group(
+            [sys.executable, os.path.abspath(__file__)] + argv, timeout,
+            on_line, env=env)
         for line in lines:
             if line.startswith('JSON_PLANE_CUT: '):
                 try:
@@ -11227,7 +11294,7 @@ def _retry_plane_cut(args, rc: int) -> int:
                 except ValueError:
                     child = None
         better = (not timed_out and child is not None
-                  and proc.returncode in (0, rc)
+                  and returncode in (0, rc)
                   and _plane_cut_better(child, rec)
                   and os.path.isfile(tmp_stem + '.kicad_pcb'))
         if better:
@@ -11237,8 +11304,6 @@ def _retry_plane_cut(args, rc: int) -> int:
                 os.replace(p, stem + p[len(tmp_stem):])
             kept = True
     finally:
-        if proc is not None and proc.poll() is None:
-            _kill_group(proc)
         for p in tmp_files():
             try:
                 os.remove(p)
@@ -11250,12 +11315,12 @@ def _retry_plane_cut(args, rc: int) -> int:
               f"{_plane_cut_counts(rec)}.")
         if held_min:
             print(held_min[-1])
-        return proc.returncode
+        return returncode
     print("Plane cut (#277): kept the first order; the reversed order "
           + ("timed out." if timed_out else
-             f"exited {proc.returncode} with {_plane_cut_counts(child)}."
+             f"exited {returncode} with {_plane_cut_counts(child)}."
              if child is not None else
-             f"exited {proc.returncode} without a record."))
+             f"exited {returncode} without a record."))
     return rc
 
 

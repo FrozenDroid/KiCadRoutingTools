@@ -104,9 +104,7 @@ def test_the_retry_ships_only_a_better_board():
     assert not better({'split_planes': [], 'open_pad_pairs': 0, 'plane_copper': None}, base)
 
 
-def test_no_retry_without_a_final_regrade():
-    # a checkpoint stop or a run without a summary has no 'final' grade: the
-    # child could never be judged better, so it must not start
+def _retry_starts_no_child(plane_cut):
     from types import SimpleNamespace
     folder = tempfile.mkdtemp()
     saved = dict(route._PLANE_CUT)
@@ -118,8 +116,7 @@ def test_no_retry_without_a_final_regrade():
                                ordering='mps', mps_reverse_rounds=False,
                                preview=False, skip_routing=False, json_out=None)
         route._PLANE_CUT.clear()
-        route._PLANE_CUT.update(region_joins=1, oracle_links=0, oracle_failed=0,
-                                oracle_remaining=0)
+        route._PLANE_CUT.update(plane_cut)
 
         def no_child(*a, **k):
             raise AssertionError('the retry started a child')
@@ -132,6 +129,22 @@ def test_no_retry_without_a_final_regrade():
         route._PLANE_CUT.clear()
         route._PLANE_CUT.update(saved)
         shutil.rmtree(folder, ignore_errors=True)
+
+
+_JOINED = dict(region_joins=1, oracle_links=0, oracle_failed=0, oracle_remaining=0)
+
+
+def test_no_retry_without_a_final_regrade():
+    # a checkpoint stop or a run without a summary has no 'final' grade: the
+    # child could never be judged better, so it must not start
+    _retry_starts_no_child(dict(_JOINED, pre_finalize=route._pour_net_items(WALLED)))
+
+
+def test_no_retry_without_a_pre_finalize_board():
+    # KICAD_PLANE_FINALIZE=0 stores no board from before the finalize: the
+    # plane-repair items cannot be counted, so the child could never win
+    _retry_starts_no_child(dict(_JOINED, final={'split_planes': ['GND'],
+                                                'open_pad_pairs': 0}))
 
 
 def test_plane_copper_counts_only_what_came_after_the_finalize():
@@ -164,24 +177,73 @@ def test_plane_copper_counts_only_what_came_after_the_finalize():
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def test_a_stopped_child_takes_its_own_children_with_it():
-    # the retry child runs kicad-cli; a timeout must stop those too
+def _gone(pid, seconds=10):
     import time
-    proc = route._popen_group(
-        ['sh', '-c', 'sleep 60 & echo $!; wait'], stdout=subprocess.PIPE, text=True)
-    grandchild = int(proc.stdout.readline())
-    route._kill_group(proc)
-    deadline = time.time() + 10
+    deadline = time.time() + seconds
     while time.time() < deadline:
         try:
-            with open(f'/proc/{grandchild}/stat') as fh:
+            with open(f'/proc/{pid}/stat') as fh:
                 if fh.read().split(') ')[1].startswith('Z'):
-                    break
+                    return True
         except FileNotFoundError:
-            break
+            return True
         time.sleep(0.1)
-    else:
-        raise AssertionError(f'pid {grandchild} still runs')
+    return False
+
+
+def test_a_stopped_child_takes_its_own_children_with_it():
+    # the retry child runs kicad-cli; a timeout must stop those too
+    proc = route._popen_group(['sh', '-c', 'sleep 60 & echo $$ $!; wait'],
+                              stdout=subprocess.PIPE, text=True)
+    child, grandchild = map(int, proc.stdout.readline().split())
+    route._kill_group(proc)
+    assert _gone(child) and _gone(grandchild), (child, grandchild)
+
+
+def _parent_with_child(timeout=600):
+    """A python parent that runs `sh` (with a `sleep` of its own) through
+    _run_child_group; returns (parent, sh pid, sleep pid)."""
+    code = (f"import sys; sys.path.insert(0, {os.path.join(ROOT, 'py_router')!r})\n"
+            "import route\n"
+            "route._run_child_group(['sh', '-c', 'sleep 60 & echo $$ $!; wait'], "
+            f"{timeout}, lambda l: print(l, flush=True))\n"
+            "print('returned', flush=True)\n")
+    parent = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE,
+                              text=True, start_new_session=True)
+    child, grandchild = map(int, parent.stdout.readline().split())
+    return parent, child, grandchild
+
+
+def test_sigterm_to_the_parent_stops_the_childs_group():
+    # a harness timeout or timeout(1) sends SIGTERM to the parent only
+    import signal
+    parent, child, grandchild = _parent_with_child()
+    try:
+        os.kill(parent.pid, signal.SIGTERM)
+        assert parent.wait(timeout=30) == 128 + signal.SIGTERM
+        assert _gone(child) and _gone(grandchild), (child, grandchild)
+    finally:
+        for pid in (child, grandchild):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def test_sigkill_to_the_parent_still_stops_the_child():
+    # no handler runs on SIGKILL; PR_SET_PDEATHSIG kills the direct child
+    import signal
+    parent, child, grandchild = _parent_with_child()
+    try:
+        os.kill(parent.pid, signal.SIGKILL)
+        parent.wait(timeout=30)
+        assert _gone(child), child
+    finally:
+        for pid in (child, grandchild):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
 
 
 def test_a_cut_is_any_join_link_or_split_plane():
