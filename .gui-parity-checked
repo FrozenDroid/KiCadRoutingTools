@@ -1,3 +1,26 @@
+f02bd541a897fb2fe19e6c6400a4ea27447cc7d6 2026-11-30 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Gate record for the FrozenDroid fork release v0.24.2+verdigris.1 (a CLI
+build for Verdigris), not a manual audit. Range a4bd19216..f02bd541a:
+upstream main to be713c55e, then the fork's interleaved connector rows,
+plane-cut retry, --diagonal-cost and --guide-plan (18 commits), Linux,
+KiCad 10.0.8, wxWidgets 3.2.10 GTK.
+(A) Flags: route.py adds --diagonal-cost, --diagonal-chamfer and
+  --guide-plan, which have no GUI control and are listed in
+  test_manifest_plan_parity's ROUTE_KNOWN_GAPS, so a GUI plan replay routes
+  without them. --guide-plan-skip is CLI-only: route.py passes it to its
+  own --guide-plan retry child.
+(B) The upstream commits in the range were not audited by hand here.
+(C) KNOWN DIVERGENCE: the plane-cut retry (route.py _retry_plane_cut,
+  KICAD_PLANE_CUT_RETRY, default on) runs only in route.py's main, after
+  batch_route returns. The GUI calls batch_route, so a GUI route never gets
+  the retry.
+GATES: tests/gui_parity/run_gui_parity.py on 894ef1a45, 90 passed, 3 failed,
+0 declared SKIP. test_manifest_plan_parity failed on the --guide-plan flags
+and passes on f02bd541a, which lists them. test_666_cap_move_gui and
+test_placement_apply_zones_gui fail on a wxGauge "pos <= m_rangeMax" assertion
+in swig_gui._check_connectivity_with_progress under GTK's debug wx; both fail
+the same way on upstream be713c55e, whose kicad_routing_plugin/ is identical.
+
 a4bd19216d0510d50a7048c3e1af452b38a27c82 2026-11-22 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
 Audit of 501ec2a5..a4bd19216: the work since v0.24.1, #2021's autoroute size
 ladder and #2031 (126 commits, merges included), macOS, KiCad 10.0.6.
