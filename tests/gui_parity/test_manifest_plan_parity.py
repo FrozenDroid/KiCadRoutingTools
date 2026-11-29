@@ -809,6 +809,10 @@ def check_owner_scoping():
 # outlive its reason.
 
 ROUTE_CLI_ONLY = {
+    # route.py passes it only to its own --guide-plan retry child; no
+    # recorded command carries it.
+    '--guide-plan-skip': "internal: route.py's --guide-plan retry passes it "
+                         "to its own child run",
     # The converter REFUSES the whole command: no faithful plan step exists.
     '--undo': "removes copper; the converter refuses the command (#459)",
     '--preview': "writes no board; the converter refuses the command (#459)",
@@ -866,6 +870,9 @@ ROUTE_KNOWN_GAPS = {
     '--diagonal-chamfer': "the smoother's corner chamfer under "
                           "--diagonal-cost; no GUI control yet, like "
                           "--diagonal-cost",
+    '--guide-plan': "lays a JSON routing plan's guides as copper before "
+                    "routing; the GUI has no control for the plan file yet, "
+                    "so a replay routes without the guides",
 }
 
 # REACHED, but the control is not restored by swig_gui's
