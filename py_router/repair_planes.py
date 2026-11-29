@@ -973,6 +973,31 @@ def _plane_join_width_resolver(config, pcb_data, input_file, net_ids,
     return resolve
 
 
+def class_vias_by_name(pcb_data, board_path, via_size, via_drill
+                       ) -> Dict[str, Tuple[float, float]]:
+    """#277: {net name: (diameter, drill)} of each net whose net class or
+    .kicad_dru via differs from the run via, read as route.py's batch_route
+    reads it (#530 / #1676). {} when the board has no rules to read."""
+    out: Dict[str, Tuple[float, float]] = {}
+    try:
+        from design_rules import DesignRules
+        rules = DesignRules.from_project(pcb_data, board_path)
+    except Exception as e:                                      # noqa: BLE001
+        print(f"  (per-net vias not read: {e})")
+        return out
+    for nid, net in pcb_data.nets.items():
+        if not nid:
+            continue
+        vd = rules.draw_size('via_diameter', nid, default=None)
+        vh = rules.draw_size('hole_size', nid, default=None)
+        if vd and vh:
+            vd, vh = rules.via_meeting_rules(vd, vh, nid)
+        if vd and vh and vh < vd and (abs(vd - via_size) > 1e-9
+                                      or abs(vh - via_drill) > 1e-9):
+            out[net.name] = (round(vd, 4), round(vh, 4))
+    return out
+
+
 def apply_net_widths(config, net_track_widths=None, netclass_width_floors=None):
     """Give the repair config the calling step's per-net netclass widths.
 
@@ -1180,6 +1205,11 @@ def _repair_planes_all(
     if via_from_class:
         from design_rules import run_via_for_rules
         via_size, via_drill = run_via_for_rules(input_file, pcb_data, via_size, via_drill)
+        # #277: the standalone CLI sizes each plane net's repair vias from its
+        # own net class / .kicad_dru via, as a route step resolves them
+        if net_vias_by_name is None:
+            net_vias_by_name = class_vias_by_name(pcb_data, input_file,
+                                                  via_size, via_drill)
         # #1279: the board's `sense:<REF>.<PAD>` groups -- protected, or why
         # not. Only when this engine parsed the board: a caller handing it
         # pcb_data (route.py's in-run finalize) has reported them already.
@@ -3092,7 +3122,8 @@ def _repair_planes_all(
                     input_file, "", [_nname],
                     layers=routing_layers,
                     track_width=_gate_tw, clearance=clearance,
-                    via_size=via_size, via_drill=via_drill,
+                    # #277: the plane net's own via
+                    via_size=_plane_via(_nid)[0], via_drill=_plane_via(_nid)[1],
                     grid_step=grid_step,
                     power_nets=power_nets, power_nets_widths=power_nets_widths,
                     # The board's copper-to-edge floor, as the two reconnect

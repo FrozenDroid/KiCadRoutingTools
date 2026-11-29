@@ -324,6 +324,9 @@ _FINALIZE_ROUTE_KNOBS = (
     # #1842: the step's via span, so the finalize's taps, joins and
     # reconnects are vias of the span too (repair_planes reads it here)
     'via_span', 'via_span_type',
+    # #277: the step's per-net vias (net class / .kicad_dru), so a casualty
+    # reconnect or a join gate draws each net's own via
+    'net_vias_by_name',
 )
 
 
@@ -397,11 +400,15 @@ from route_summary import (SUMMARY_SINK as _SUMMARY_SINK,          # noqa: E402
 # caller that forgets cannot reintroduce the recursion.
 _PLANE_FINALIZE_DEPTH = 0
 
-# #277: the outermost run's plane-cut record, for main's order retry
-# (_retry_plane_cut): the region joins and oracle links its plane finalize
-# added, which a plane that this run's tracks cut needs, and its pad pairs
-# connected and total.
+# #277: the outermost run's plane-cut record, for main's order retry and
+# exit code (_retry_plane_cut): the region joins its plane finalize landed,
+# the links its oracle routed, failed and left, and under 'final' the final
+# re-grade's open pad pairs and the pour nets it grades split.
 _PLANE_CUT: dict = {}
+_PROCESS_T0 = time.time()
+#: #277: the exit code of a run under --escalation off that ships a pour net
+#: it graded split, which finish_design_rules' 3 does not cover
+PLANE_SPLIT_EXIT = 4
 
 
 def _counting_joins277(engine):
@@ -870,6 +877,21 @@ def _final_regrade(pcb_data, output_file: str, return_results: bool,
     record = json.loads(json.dumps(record))
     print(f"JSON_REGRADE: {json.dumps(record)}")
     _FINAL_REGRADE[0] = record
+    # #277: what the plane-cut retry and exit code compare -- the open pad
+    # pairs of every graded net and the pour nets graded split, on the board
+    # the run ships
+    try:
+        _pour277 = {name_of.get(z.net_id)
+                    for z in pour_zones(getattr(board, 'zones', None) or [])}
+        _PLANE_CUT['final'] = {
+            'open_pad_pairs': sum(
+                max(0, int(g['pad_pairs'][0]) - int(g['pad_pairs'][1]))
+                for g in grades.values() if g.get('pad_pairs')),
+            'split_planes': sorted(n for n, g in grades.items()
+                                   if n in _pour277 and g.get('broken')),
+        }
+    except Exception as _e277:                                  # noqa: BLE001
+        print(f"  (plane-cut grade skipped: {_e277})")
 
     fs, osn = record['failed_single'], record['open_single']
     _scope_set = set(routing_scope)
@@ -2639,6 +2661,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 # #530 decision 4: --via-size/--via-drill omitted -> each net's
                 # via is its own class / rule draw size (config.net_via_sizes).
                 via_from_class: bool = False,
+                # #277: per-net vias {net name: (diameter, drill)} a parent
+                # step resolved; they win over the class read, which a
+                # sub-run on a board without its project cannot do
+                net_vias_by_name: Optional[Dict[str, Tuple[float, float]]] = None,
                 bga_exclusion_zones: Optional[List[Tuple[float, float, float, float]]] = None,
                 direction_order: str = None,
                 ordering_strategy: str = defaults.DEFAULT_ORDERING_STRATEGY,
@@ -3724,7 +3750,17 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # #530 decision 4: per-net via geometry -> config.net_via_sizes (the
     # obstacle map grows one via-legality rung per distinct size; a 0.21.x
     # router binary without rung support routes single-rung, announced).
-    if via_from_class and _per_net_via:
+    if net_vias_by_name:
+        _nid_of277 = {n.name: nid for nid, n in pcb_data.nets.items()}
+        for _nm277, _v277 in net_vias_by_name.items():
+            if _nm277 in _nid_of277:
+                _per_net_via[_nid_of277[_nm277]] = (float(_v277[0]),
+                                                    float(_v277[1]))
+    if _per_net_via:
+        _reconcile_kwargs['net_vias_by_name'] = {
+            pcb_data.nets[_n].name: tuple(_v) for _n, _v in _per_net_via.items()
+            if _n in pcb_data.nets}
+    if _per_net_via:
         try:
             import grid_router as _gr
             _rung_ok = hasattr(_gr.GridObstacleMap, 'add_blocked_vias_rung_batch')
@@ -7650,10 +7686,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         pass
     if final_reconcile and not _plane_finalize_active():
         _PLANE_CUT.clear()
-        _PLANE_CUT.update(
-            region_joins=0, oracle_links=0,
-            pad_pairs=[summary.get('pad_pairs_connected', 0),
-                       summary.get('pad_pairs_total', 0)])
+        _PLANE_CUT.update(region_joins=0, oracle_links=0, oracle_failed=0,
+                          oracle_remaining=0)
     print(f"JSON_SUMMARY: {json.dumps(summary)}")
     from route_summary import sink_summary
     sink_summary(summary)          # the sink and its printed-floor record
@@ -8650,9 +8684,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         _orc, results_data, pcb_data, all_swap_segments,
                         all_swap_vias, '(plane finalize oracle)',
                         'Plane finalize oracle (GUI)')
-                _PLANE_CUT['oracle_links'] = (
-                    _PLANE_CUT.get('oracle_links', 0)
-                    + int(_orc.get('links_routed') or 0))
+                for _k277, _o277 in (('oracle_links', 'links_routed'),
+                                     ('oracle_failed', 'links_failed'),
+                                     ('oracle_remaining', 'remaining')):
+                    _PLANE_CUT[_k277] = (_PLANE_CUT.get(_k277, 0)
+                                         + int(_orc.get(_o277) or 0))
                 try:
                     import json as _json9
                     print('JSON_ORACLE: ' + _json9.dumps(
@@ -10908,87 +10944,229 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         return successful, failed, total_time, results_data
     return successful, failed, total_time
 
-def _plane_cut_count(rec) -> int:
-    return int(rec.get('region_joins', 0) or 0) + int(rec.get('oracle_links', 0) or 0)
+def _plane_copper_added(input_file: str, output_file: str) -> int:
+    """The segments and vias on pour nets that `output_file` has and
+    `input_file` does not: every plane-repair item (taps, region joins, gate
+    straps, last-resort vias, oracle links) of the run."""
+    from collections import Counter
+
+    def items(path, pours=None):
+        board = parse_kicad_pcb(path)
+        names = {nid: n.name for nid, n in board.nets.items()}
+        if pours is None:
+            pours = {names.get(z.net_id)
+                     for z in pour_zones(getattr(board, 'zones', None) or [])}
+        keys = Counter()
+        for s in board.segments:
+            n = names.get(s.net_id)
+            if n in pours:
+                keys[('s', n, s.layer, round(s.start_x, 4), round(s.start_y, 4),
+                      round(s.end_x, 4), round(s.end_y, 4))] += 1
+        for v in board.vias:
+            n = names.get(v.net_id)
+            if n in pours:
+                keys[('v', n, round(v.x, 4), round(v.y, 4))] += 1
+        return keys, pours
+
+    out, pours = items(output_file)
+    return sum((out - items(input_file, pours)[0]).values())
+
+
+def _plane_cut_record(args, rc: int, copper: bool) -> dict:
+    """This run's _PLANE_CUT with the final grade lifted to the top, and
+    with `copper` its plane-repair item count (_plane_copper_added)."""
+    rec = {k: v for k, v in _PLANE_CUT.items() if k != 'final'}
+    final = _PLANE_CUT.get('final') or {}
+    rec['split_planes'] = list(final.get('split_planes') or [])
+    rec['open_pad_pairs'] = final.get('open_pad_pairs')
+    rec['plane_copper'] = None
+    if copper:
+        try:
+            rec['plane_copper'] = _plane_copper_added(args.input_file,
+                                                      args.output_file)
+        except Exception as e:                                  # noqa: BLE001
+            print(f"  (plane copper count skipped: {e})")
+    rec['exit'] = rc
+    return rec
+
+
+def _plane_cut_needed(rec) -> bool:
+    """True when the plane finalize had to join regions, the oracle had links
+    to route, or a pour net ships split: the run's tracks cut a plane."""
+    return bool(rec.get('region_joins') or rec.get('oracle_links')
+                or rec.get('oracle_failed') or rec.get('oracle_remaining')
+                or rec.get('split_planes'))
+
+
+def _plane_cut_better(child, parent) -> bool:
+    """True when `child` ships no more split planes and no more open pad
+    pairs than `parent`, and fewer of one of those or fewer plane-repair
+    items. An unknown count is never better."""
+    try:
+        cs, ps = len(child['split_planes']), len(parent['split_planes'])
+        co, po = int(child['open_pad_pairs']), int(parent['open_pad_pairs'])
+        cc, pc = int(child['plane_copper']), int(parent['plane_copper'])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return cs <= ps and co <= po and (cs, co, cc) < (ps, po, pc)
+
+
+def _split_plane_exit(rec, rc: int) -> int:
+    """#277: under --escalation off, a run that ships a pour net split exits
+    PLANE_SPLIT_EXIT (also over --strict-sizes' 3); the policy forbids the
+    smaller via that could have joined it."""
+    if not rec.get('split_planes') or rc not in (0, 3):
+        return rc
+    try:
+        from fab_tiers import get_escalation_policy
+        if get_escalation_policy()[0] != 'off':
+            return rc
+    except Exception:                                           # noqa: BLE001
+        return rc
+    print(f"Plane split (#277): {', '.join(rec['split_planes'])} ship(s) in "
+          f"pieces under --escalation off; exit {PLANE_SPLIT_EXIT}.")
+    return PLANE_SPLIT_EXIT
 
 
 def _retry_plane_cut(args, rc: int) -> int:
-    """#277: when this run's plane finalize had to join plane regions or
-    add oracle links, the run's own tracks cut a plane net that the run
-    routes. The MPS order then routed a net last that the earlier nets'
-    tracks had boxed in, and its detour cut the plane (V-Light: USB_CC2
-    looped around USB_CC1's and USB_DM's back-layer runs at the USB-C
-    socket). Route once more with the MPS rounds reversed, in a child
-    process into a temporary output, and keep that output when it connects
-    at least as many pad pairs, needs fewer plane repairs and exits 0 or as
-    this run did. Returns the exit code of the output that ships.
+    """#277: when this run's tracks cut a plane net it routes (the plane
+    finalize joined regions, the oracle had links, or a pour net ships
+    split), route once more with the MPS rounds reversed. The MPS order can
+    route last a net that the earlier nets' tracks boxed in, and its detour
+    cuts the plane (V-Light: USB_CC2 looped around USB_CC1's and USB_DM's
+    back-layer runs at the USB-C socket). The child process writes a
+    temporary output; it ships when it exits 0 or as this run does, ships no
+    more split planes and open pad pairs, and is better in one of those or in
+    its plane-repair item count (_plane_cut_better). Returns the exit code of
+    the output that ships, PLANE_SPLIT_EXIT included (_split_plane_exit).
 
     Off with KICAD_PLANE_CUT_RETRY=0, and for --ordering other than mps,
     --mps-reverse-rounds, --preview, --skip-routing and an output that is
-    the input file."""
+    the input file. KICAD_PLANE_CUT_RETRY_TIMEOUT (s) bounds the child; the
+    default is three times this run's time, at least 300 s."""
+    import glob
     import subprocess
-    rec = dict(_PLANE_CUT)
-    print('JSON_PLANE_CUT: ' + json.dumps(dict(rec, exit=rc)))
-    cuts = _plane_cut_count(rec)
+    import threading
     out = os.path.abspath(args.output_file) if args.output_file else ''
-    if (not cuts or os.environ.get('KICAD_PLANE_CUT_RETRY', '1') == '0'
-            or os.environ.get('KICAD_PLANE_CUT_RETRY_CHILD')
-            or getattr(args, 'mps_reverse_rounds', False)
-            or getattr(args, 'ordering', 'mps') != 'mps'
-            or getattr(args, 'preview', False)
-            or getattr(args, 'skip_routing', False)
-            or not out or not os.path.isfile(out)
-            or os.path.abspath(args.input_file) == out):
+    child_run = bool(os.environ.get('KICAD_PLANE_CUT_RETRY_CHILD'))
+    eligible = (os.environ.get('KICAD_PLANE_CUT_RETRY', '1') != '0'
+                and not child_run
+                and not getattr(args, 'mps_reverse_rounds', False)
+                and getattr(args, 'ordering', 'mps') == 'mps'
+                and not getattr(args, 'preview', False)
+                and not getattr(args, 'skip_routing', False)
+                and out.endswith('.kicad_pcb') and os.path.isfile(out)
+                and os.path.abspath(args.input_file) != out)
+    rec = _plane_cut_record(args, rc, copper=False)
+    want = eligible and _plane_cut_needed(rec)
+    if (want or child_run) and out and os.path.isfile(out):
+        rec = _plane_cut_record(args, rc, copper=True)
+    rc = _split_plane_exit(rec, rc)
+    rec['exit'] = rc
+    print('JSON_PLANE_CUT: ' + json.dumps(rec), flush=True)
+    if not want:
         return rc
     argv = list(sys.argv[1:])
     idx = [i for i, a in enumerate(argv)
            if not a.startswith('-') and os.path.abspath(a) == out]
-    if not idx or not out.endswith('.kicad_pcb'):
+    if not idx:
         return rc
     stem = out[:-len('.kicad_pcb')]
     tmp_stem = stem + '.plane-cut-retry'
+
+    def tmp_files():
+        return glob.glob(glob.escape(tmp_stem) + '.*')
+
+    for p in tmp_files():          # an earlier run's leftovers
+        os.remove(p)
     argv[idx[-1]] = tmp_stem + '.kicad_pcb'
+    json_out = getattr(args, 'json_out', None)
+    tmp_json = tmp_stem + '.json-out.json'
+    for i, a in enumerate(argv):
+        if a == '--json-out' and i + 1 < len(argv):
+            argv[i + 1] = tmp_json
+        elif a.startswith('--json-out='):
+            argv[i] = '--json-out=' + tmp_json
     argv.append('--mps-reverse-rounds')
-    print(f"\nPlane cut (#277): the plane finalize added "
-          f"{rec.get('region_joins', 0)} region join(s) and "
-          f"{rec.get('oracle_links', 0)} oracle link(s), so this run's tracks "
-          f"cut a plane. Routing again with the MPS rounds reversed "
-          f"(KICAD_PLANE_CUT_RETRY=0 turns this off)...", flush=True)
-    folder = os.path.dirname(out) or '.'
-    before = set(os.listdir(folder))
+    timeout = float(os.environ.get('KICAD_PLANE_CUT_RETRY_TIMEOUT') or
+                    max(300.0, 3.0 * (time.time() - _PROCESS_T0)))
+    print(f"\nPlane cut (#277): the plane finalize joined "
+          f"{rec.get('region_joins', 0)} region(s), the oracle routed "
+          f"{rec.get('oracle_links', 0)} and left {rec.get('oracle_remaining', 0)} "
+          f"link(s), {len(rec['split_planes'])} pour net(s) ship split, and "
+          f"{rec.get('plane_copper')} plane-repair item(s) were added: this "
+          f"run's tracks cut a plane. Routing again with the MPS rounds "
+          f"reversed, for at most {timeout:.0f} s (KICAD_PLANE_CUT_RETRY=0 "
+          f"turns this off)...", flush=True)
     env = dict(os.environ, KICAD_PLANE_CUT_RETRY_CHILD='1')
-    proc = subprocess.run([sys.executable, os.path.abspath(__file__)] + argv,
-                          env=env, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, text=True)
-    child = None
-    for line in proc.stdout.splitlines():
-        print(f"  [retry] {line}")
-        if line.startswith('JSON_PLANE_CUT: '):
-            try:
-                child = json.loads(line[len('JSON_PLANE_CUT: '):])
-            except ValueError:
-                child = None
-    made = sorted(n for n in set(os.listdir(folder)) - before
-                  if n.startswith(os.path.basename(tmp_stem) + '.'))
-    pp, cpp = rec.get('pad_pairs') or [0, 0], (child or {}).get('pad_pairs') or [0, 0]
-    better = (child is not None and proc.returncode in (0, rc)
-              and _plane_cut_count(child) < cuts and cpp[0] >= pp[0]
-              and os.path.isfile(tmp_stem + '.kicad_pcb'))
-    for name in made:
-        src = os.path.join(folder, name)
+    lines, held_min, child, timed_out, kept = [], [], None, False, False
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__)] + argv, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            bufsize=1)
+
+        def pump():
+            for line in proc.stdout:
+                line = line.rstrip('\n')
+                lines.append(line)
+                if line.startswith('JSON_SUMMARY_MIN: '):
+                    held_min.append(line)
+                print(f"  [retry] {line}", flush=True)
+
+        reader = threading.Thread(target=pump, daemon=True)
+        reader.start()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.kill()
+            proc.wait()
+        reader.join(timeout=30)
+        for line in lines:
+            if line.startswith('JSON_PLANE_CUT: '):
+                try:
+                    child = json.loads(line[len('JSON_PLANE_CUT: '):])
+                except ValueError:
+                    child = None
+        better = (not timed_out and child is not None
+                  and proc.returncode in (0, rc)
+                  and _plane_cut_better(child, rec)
+                  and os.path.isfile(tmp_stem + '.kicad_pcb'))
         if better:
-            os.replace(src, stem + name[len(os.path.basename(tmp_stem)):])
-        else:
-            os.remove(src)
-    if better:
+            if json_out and os.path.isfile(tmp_json):
+                os.replace(tmp_json, json_out)
+            for p in tmp_files():
+                os.replace(p, stem + p[len(tmp_stem):])
+            kept = True
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for p in tmp_files():
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    if kept:
         print(f"Plane cut (#277): kept the reversed order: "
-              f"{_plane_cut_count(child)} plane repair(s) instead of {cuts}, "
-              f"{cpp[0]}/{cpp[1]} pad pairs connected (was {pp[0]}/{pp[1]}).")
+              f"{len(child['split_planes'])} split plane(s), "
+              f"{child['open_pad_pairs']} open pad pair(s), "
+              f"{child['plane_copper']} plane-repair item(s), against "
+              f"{len(rec['split_planes'])}, {rec['open_pad_pairs']} and "
+              f"{rec['plane_copper']}.")
+        if held_min:
+            print(held_min[-1])
         return proc.returncode
-    print(f"Plane cut (#277): kept the first order; the reversed order "
-          + (f"needed {_plane_cut_count(child)} plane repair(s), connected "
-             f"{cpp[0]}/{cpp[1]} pad pairs and exited {proc.returncode}."
-             if child is not None else f"exited {proc.returncode} without a record."))
+    print("Plane cut (#277): kept the first order; the reversed order "
+          + ("timed out." if timed_out else
+             f"exited {proc.returncode} with "
+             f"{len(child['split_planes'])} split plane(s), "
+             f"{child['open_pad_pairs']} open pad pair(s) and "
+             f"{child['plane_copper']} plane-repair item(s)."
+             if child is not None else
+             f"exited {proc.returncode} without a record."))
     return rc
 
 

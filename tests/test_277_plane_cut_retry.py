@@ -1,116 +1,111 @@
-"""route.py's plane-cut order retry (#277) and the repair's per-net vias.
+"""route.py's plane-cut retry and exit code (#277), on a real board.
 
-When the plane finalize of a run has to join plane regions or add oracle
-links, the run's own tracks cut a plane net it routes. `_retry_plane_cut`
-then routes once more with the MPS rounds reversed in a child process and
-keeps that output only when it needs fewer plane repairs, connects at least
-as many pad pairs and exits 0 or as the first run did. The child process is
-replaced by a stub here, so these tests route nothing; the V-Light USB-C
-board of #277 is the measured case.
+tests/fixtures/277_split_plane_walled.kicad_pcb is a 20 x 10 mm two-layer
+board whose B.Cu GND pour a SIG track cuts in two, with a SIG track over it
+on F.Cu, so no join can cross. Routing SIG2 and GND there leaves GND split:
+the run routes once more with the MPS rounds reversed, keeps its first board
+because the second is no better, and exits PLANE_SPLIT_EXIT under
+--escalation off. The V-Light USB-C board of #277, where the reversed order
+ships the better board, is the measured case for keeping the child's.
 """
+import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
-    os.path.abspath(__file__))), 'py_router'))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, 'py_router'))
 
 import route  # noqa: E402
 from kicad_oracle import ORACLE_WIDTH_MAPS, oracle_net_widths_by_name  # noqa: E402
 
-#: the child process is a stub, so this is a fast unit test
-RUN_ALL_FAST_OK = True
+WALLED = os.path.join(ROOT, 'tests', 'fixtures', '277_split_plane_walled.kicad_pcb')
 
 
-def _args(folder, **kw):
-    a = dict(input_file=os.path.join(folder, 'in.kicad_pcb'),
-             output_file=os.path.join(folder, 'out.kicad_pcb'),
-             mps_reverse_rounds=False, ordering='mps', preview=False,
-             skip_routing=False)
-    a.update(kw)
-    return SimpleNamespace(**a)
+def _route(folder, *extra, env=None):
+    out = os.path.join(folder, 'out.kicad_pcb')
+    cmd = [sys.executable, os.path.join(ROOT, 'py_router', 'route.py'), WALLED, out,
+           '--nets', 'SIG2', 'GND', '--layers', 'F.Cu', 'B.Cu', *extra]
+    e = dict(os.environ, KICAD_RIP_PREEXISTING='0', **(env or {}))
+    e.pop('KICAD_PLANE_CUT_RETRY_CHILD', None)
+    p = subprocess.run(cmd, cwd=ROOT, env=e, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, text=True, timeout=900)
+    return p.returncode, p.stdout, out
 
 
-def _run(first, child, child_rc=0, rc=0, **kw):
-    """Run _retry_plane_cut on a first-run record `first` against a stubbed
-    child that writes its output and prints record `child`. Returns
-    (exit code, the output file's text, the folder's file names, the calls)."""
+def _record(log, prefix='JSON_PLANE_CUT: '):
+    return [json.loads(line[len(prefix):]) for line in log.splitlines()
+            if line.startswith(prefix)]
+
+
+def test_a_split_plane_under_off_exits_non_zero_after_a_retry():
     folder = tempfile.mkdtemp()
-    args = _args(folder, **kw)
-    for name in ('in.kicad_pcb', 'out.kicad_pcb', 'out.kicad_pro'):
-        with open(os.path.join(folder, name), 'w') as fh:
-            fh.write('first')
-    calls = []
-
-    def fake_run(cmd, **_k):
-        calls.append(cmd)
-        out = next(a for a in cmd if a.endswith('.plane-cut-retry.kicad_pcb'))
-        for path in (out, out[:-len('.kicad_pcb')] + '.kicad_pro'):
-            with open(path, 'w') as fh:
-                fh.write('retry')
-        line = 'JSON_PLANE_CUT: ' + route.json.dumps(child)
-        return subprocess.CompletedProcess(cmd, child_rc, stdout=line + '\n')
-
-    route._PLANE_CUT.clear()
-    route._PLANE_CUT.update(first)
-    old_argv, old_run = sys.argv, subprocess.run
-    sys.argv = ['route.py', args.input_file, args.output_file, '--nets', 'A']
-    subprocess.run = fake_run
     try:
-        code = route._retry_plane_cut(args, rc)
+        # leftovers of an earlier run with the retry's temporary names
+        for ext in ('.kicad_pcb', '.kicad_pro', '.json-out.json'):
+            with open(os.path.join(folder, 'out.plane-cut-retry' + ext), 'w') as fh:
+                fh.write('stale')
+        json_out = os.path.join(folder, 'summary.json')
+        rc, log, _out = _route(folder, '--escalation', 'off', '--json-out', json_out)
+        assert rc == route.PLANE_SPLIT_EXIT, (rc, log[-3000:])
+        rec = _record(log)
+        assert rec and rec[0]['split_planes'] == ['GND'], rec
+        # the child ran, wrote its summary to the temporary name, and lost
+        assert '  [retry] JSON_PLANE_CUT: ' in log
+        assert 'out.plane-cut-retry.json-out.json' in log
+        assert 'kept the first order' in log
+        names = sorted(os.listdir(folder))
+        assert names == ['out.kicad_pcb', 'out.kicad_pro', 'summary.json'], names
+        with open(json_out) as fh:
+            assert 'GND' in json.load(fh)['failed_single']
     finally:
-        sys.argv, subprocess.run = old_argv, old_run
-    with open(args.output_file) as fh:
-        text = fh.read()
-    return code, text, sorted(os.listdir(folder)), calls
+        shutil.rmtree(folder, ignore_errors=True)
 
 
-CUT = {'region_joins': 1, 'oracle_links': 2, 'pad_pairs': [21, 21]}
-CLEAN = {'region_joins': 0, 'oracle_links': 0, 'pad_pairs': [21, 21]}
-
-
-def test_a_run_without_plane_repairs_is_not_routed_again():
-    code, text, _names, calls = _run(CLEAN, CLEAN)
-    assert (code, text, calls) == (0, 'first', [])
-
-
-def test_a_cut_routes_again_with_the_rounds_reversed_and_keeps_a_clean_retry():
-    code, text, names, calls = _run(CUT, CLEAN, rc=3)
-    assert len(calls) == 1 and calls[0][-1] == '--mps-reverse-rounds'
-    assert code == 0 and text == 'retry'
-    assert names == ['in.kicad_pcb', 'out.kicad_pcb', 'out.kicad_pro']
-
-
-def test_a_retry_that_connects_fewer_pad_pairs_is_dropped():
-    worse = dict(CLEAN, pad_pairs=[20, 21])
-    code, text, names, _calls = _run(CUT, worse)
-    assert (code, text) == (0, 'first')
-    assert names == ['in.kicad_pcb', 'out.kicad_pcb', 'out.kicad_pro']
-
-
-def test_a_retry_with_as_many_plane_repairs_is_dropped():
-    code, text, _names, _calls = _run(CUT, dict(CUT))
-    assert (code, text) == (0, 'first')
-
-
-def test_a_retry_that_exits_with_a_new_error_is_dropped():
-    code, text, _names, _calls = _run(CUT, CLEAN, child_rc=3, rc=0)
-    assert (code, text) == (0, 'first')
-
-
-def test_no_retry_for_another_ordering_or_with_the_knob_off():
-    assert _run(CUT, CLEAN, ordering='inside_out')[3] == []
-    assert _run(CUT, CLEAN, mps_reverse_rounds=True)[3] == []
-    os.environ['KICAD_PLANE_CUT_RETRY'] = '0'
+def test_only_escalation_off_turns_a_split_plane_into_an_exit_code():
+    # (under fab the walled board's run escalates until GND connects, so
+    # the policy is set here rather than on a routed board)
+    import fab_tiers
+    split = {'split_planes': ['GND']}
+    prev = fab_tiers.get_escalation_policy()
     try:
-        assert _run(CUT, CLEAN)[3] == []
+        fab_tiers.set_escalation_policy('off')
+        assert route._split_plane_exit(split, 0) == route.PLANE_SPLIT_EXIT
+        assert route._split_plane_exit(split, 3) == route.PLANE_SPLIT_EXIT
+        assert route._split_plane_exit(split, 2) == 2
+        assert route._split_plane_exit({'split_planes': []}, 0) == 0
+        for policy in ('fab', 'board'):
+            fab_tiers.set_escalation_policy(policy)
+            assert route._split_plane_exit(split, 0) == 0
     finally:
-        del os.environ['KICAD_PLANE_CUT_RETRY']
+        fab_tiers.set_escalation_policy(*prev)
+
+
+def test_the_retry_ships_only_a_better_board():
+    base = {'split_planes': ['GND'], 'open_pad_pairs': 1, 'plane_copper': 10}
+    better = route._plane_cut_better
+    assert better({'split_planes': [], 'open_pad_pairs': 1, 'plane_copper': 50}, base)
+    assert better({'split_planes': ['GND'], 'open_pad_pairs': 1, 'plane_copper': 9}, base)
+    # a child whose joins failed ships more split planes or open pairs
+    assert not better({'split_planes': ['GND', 'VCC'], 'open_pad_pairs': 0,
+                       'plane_copper': 0}, base)
+    assert not better({'split_planes': [], 'open_pad_pairs': 2, 'plane_copper': 0}, base)
+    assert not better(dict(base), base)
+    assert not better({'split_planes': [], 'open_pad_pairs': 0, 'plane_copper': None}, base)
+
+
+def test_a_cut_is_any_join_link_or_split_plane():
+    assert not route._plane_cut_needed({'region_joins': 0, 'oracle_links': 0,
+                                        'split_planes': []})
+    for key, val in (('region_joins', 1), ('oracle_links', 2), ('oracle_failed', 1),
+                     ('oracle_remaining', 1), ('split_planes', ['GND'])):
+        assert route._plane_cut_needed({key: val})
 
 
 def test_the_oracle_gets_each_nets_own_via_by_name():
+    from types import SimpleNamespace
     assert 'net_via_sizes' in ORACLE_WIDTH_MAPS
     cfg = SimpleNamespace(net_via_sizes={1: (0.8, 0.4)})
     nets = {1: SimpleNamespace(name='+3V3'), 2: SimpleNamespace(name='GND')}

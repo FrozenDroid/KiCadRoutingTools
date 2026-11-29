@@ -890,7 +890,11 @@ class Chain(ChainEvents):
                 continue
             self.last_iterations = ((self.last_iterations or 0)
                                     + int(summary.get('total_iterations') or 0))
-        m = re.search(r'^JSON_SUMMARY_MIN: (\{.*\})$', text, re.M)
+        # #277: the last line -- a plane-cut retry that ships its board
+        # prints the child's after the parent's
+        m = None
+        for m in re.finditer(r'^JSON_SUMMARY_MIN: (\{.*\})$', text, re.M):
+            pass
         if m:
             try:
                 summary_min = json.loads(m.group(1))
