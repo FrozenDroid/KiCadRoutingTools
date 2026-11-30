@@ -3946,6 +3946,36 @@ def _rung_search_pair(config, pcb_data):
     return pair
 
 
+def _near_net_pad(config, pcb_data, net_id, cell):
+    """Is grid ``cell`` within PAD_ENTRY_NECK_MM of a pad of ``net_id`` on
+    the cell's layer? Under ``--escalation off`` a neck is a pad entry only."""
+    from check_drc import point_to_pad_distance
+    pads = ((getattr(pcb_data, 'pads_by_net', None) or {}).get(net_id)
+            or []) if pcb_data is not None else []
+    x, y = cell[0] * config.grid_step, cell[1] * config.grid_step
+    layer = (config.layers[cell[2]]
+             if len(cell) > 2 and 0 <= cell[2] < len(config.layers) else None)
+    reach = PAD_ENTRY_NECK_MM + 1e-9
+    for p in pads:
+        hx, hy = pad_rect_halfspan(p, reach)   # cheap box test first
+        if abs(x - p.global_x) > hx or abs(y - p.global_y) > hy:
+            continue
+        pl = getattr(p, 'layers', None) or ()
+        if (layer is None or layer in pl or '*.Cu' in pl
+                or pad_is_plated_through(p)) and \
+                point_to_pad_distance(x, y, p) <= PAD_ENTRY_NECK_MM + 1e-9:
+            return True
+    return False
+
+
+def _edge_has_pad_end(sources, targets, config, pcb_data, net_id):
+    """Can the edge have a pad entry at all: is a source or target cell near
+    a pad of the net (_near_net_pad)? An exact-fill link between two pour
+    islands far from every pad has none."""
+    return any(_near_net_pad(config, pcb_data, net_id, c)
+               for cells in (sources, targets) for c in (cells or ()))
+
+
 def _edge_span_mm(sources, targets, grid_step):
     """Min source->target span (mm): a cheap 'is this a short escape vs a trunk' proxy."""
     best = float('inf')
@@ -4713,6 +4743,7 @@ def _route_main_connection(router, obstacles, config, sources, targets, track_ma
     Under ``--escalation off`` a wide edge the ladder may not narrow (or a
     short one it could not) gets a pad-entry neck instead (#1452,
     _pad_entry_neck_route): full width up to the last stretch into the pad.
+    An edge with no end near a pad of the net gets no neck at all.
     ``pad_sources`` False (a tap from trunk copper) keeps the source end wide.
 
     "Wide" covers POWER-configured nets (neck floor = the layer routing width)
@@ -4758,6 +4789,13 @@ def _route_main_connection(router, obstacles, config, sources, targets, track_ma
     if all(_floored_neck_width(config, net_id, l, w)
            >= config.get_net_track_width(net_id, l) - 1e-9
            for l, w in zip(config.layers, _neck_ws)):
+        return result + (False, None)
+    from fab_tiers import may_narrow
+    if not may_narrow() and not _edge_has_pad_end(sources, targets, config,
+                                                  pcb_data, net_id):
+        print(f"{print_prefix}{YELLOW}Wide {'power' if power_wide else 'impedance'} "
+              f"route blocked - no neck-down (--escalation off): no end of the "
+              f"edge is near a pad, so it has no pad entry to neck into{RESET}")
         return result + (False, None)
     span_mm = _edge_span_mm(sources, targets, config.grid_step)
     neck_floor = layer_w if power_wide else config.track_width
@@ -4827,6 +4865,14 @@ def _route_main_connection(router, obstacles, config, sources, targets, track_ma
                 router, obstacles, config, sources, targets, tm,
                 pcb_data, net_id, print_prefix, direction_labels, single_direction, waypoints)
             total_iters += r[1]
+            if (r[0] is not None and not may_narrow() and not all(
+                    _near_net_pad(config, pcb_data, net_id, e)
+                    for e in (r[0][0], r[0][-1]))):
+                # a pad entry: both ends of the narrow edge are near a pad
+                print(f"{print_prefix}{YELLOW}Neck-down at {w:.4f}mm rejected: an "
+                      f"end of the edge is not within {PAD_ENTRY_NECK_MM:g}mm "
+                      f"of a pad (--escalation off){RESET}")
+                continue
             if r[0] is not None and not _neck_path_ok(r[0], config.grid_step):
                 # A 2 mm span routed as a 12 mm detour is a narrow trunk, not a
                 # pad entry (cm5-io USBH1_VBUS 0.2 mm x 12.1 mm, USB30_DN half

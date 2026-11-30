@@ -431,6 +431,34 @@ def _finalize_depth(delta: int) -> None:
     _PLANE_FINALIZE_DEPTH = max(0, _PLANE_FINALIZE_DEPTH + delta)
 
 
+def preserve_reconcile_widths(rk, ids, orig_widths, pcb_data, config):
+    """Carry a reconciled net's wider routed width into ``rk``'s power-net widths."""
+    pn = list(rk.get('power_nets') or [])
+    pw = list(rk.get('power_nets_widths') or [])
+    if len(pn) != len(pw):
+        return
+    from net_queries import matches_net_filter
+    from fab_tiers import may_narrow
+    tw = rk.get('track_width') or config.track_width
+    for nid in sorted(ids):
+        w = orig_widths.get(nid, 0.0)
+        name = pcb_data.nets[nid].name if nid in pcb_data.nets else None
+        if not name or w <= (tw or 0.0) + 1e-6:
+            continue
+        if pn and matches_net_filter(name, pn):
+            continue  # explicit power width wins
+        if (not may_narrow()
+                and w < (config.net_track_widths or {}).get(nid, 0.0) - 1e-6):
+            continue  # under off, this channel would override the wider class width
+        pn.append(name)
+        pw.append(w)
+        print(f"  Preserving routed width {w}mm for reconciled net {name} "
+              f"(original copper was wider than this run's {tw}mm default)")
+    if pn:
+        rk['power_nets'] = pn
+        rk['power_nets_widths'] = pw
+
+
 def _plane_finalize_active() -> bool:
     return _PLANE_FINALIZE_DEPTH > 0
 
@@ -9242,28 +9270,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                              for _s in _lst)
 
             def _preserve_widths5(_ids):
-                _pn5 = list(_rk.get('power_nets') or [])
-                _pw5 = list(_rk.get('power_nets_widths') or [])
-                if len(_pn5) != len(_pw5):
-                    return
-                from net_queries import matches_net_filter as _mnf5
-                _tw5 = _rk.get('track_width') or config.track_width
-                for _nid5 in sorted(_ids):
-                    _w5 = _orig_w5.get(_nid5, 0.0)
-                    _nm5 = (pcb_data.nets[_nid5].name
-                            if _nid5 in pcb_data.nets else None)
-                    if not _nm5 or _w5 <= (_tw5 or 0.0) + 1e-6:
-                        continue
-                    if _pn5 and _mnf5(_nm5, _pn5):
-                        continue  # explicit power width wins
-                    _pn5.append(_nm5)
-                    _pw5.append(_w5)
-                    print(f"  Preserving routed width {_w5}mm for reconciled "
-                          f"net {_nm5} (original copper was wider than this "
-                          f"run's {_tw5}mm default)")
-                if _pn5:
-                    _rk['power_nets'] = _pn5
-                    _rk['power_nets_widths'] = _pw5
+                preserve_reconcile_widths(_rk, _ids, _orig_w5, pcb_data, config)
             _preserve_widths5(_rec_ids)
 
             def _enrol_lap_victims1554():

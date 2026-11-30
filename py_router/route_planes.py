@@ -496,7 +496,8 @@ def _audit_plane_via_map(obstacles, pcb_data, config, net_id,
         print(f"  [OBSTACLE AUDIT route_planes] skipped ({e})")
 
 
-def _path_to_segments(path, via_pos, pad, pad_layer, net_id, config, coord):
+def _path_to_segments(path, via_pos, pad, pad_layer, net_id, config, coord,
+                      pcb_data=None):
     """Convert an A* grid path (oriented via->pad) into trace segment dicts.
 
     Shared by route_via_to_pad (single source) and route_multi_source_to_pad
@@ -550,31 +551,43 @@ def _path_to_segments(path, via_pos, pad, pad_layer, net_id, config, coord):
                 'net_id': net_id
             })
 
-    return _bound_tap_neck(segments, net_id, pad_layer, config)
+    return _bound_tap_neck(segments, net_id, pad_layer, config, pcb_data)
 
 
-def _bound_tap_neck(segments, net_id, pad_layer, config):
-    """A plane tap is drawn at the board default width, so for a power net it
-    is a NECK. That is a pad entry only while it is short: cm5-io's +5V
-    (2 mm class) shipped 47 taps at 0.09 mm, one 7.25 mm long, under
-    ``--escalation off``. Record every necked tap in the fab ledger, and under
-    ``off`` refuse one longer than the pad-entry allowance (the caller reports
-    the pad unconnected instead of shipping a thread as a rail)."""
+def _bound_tap_neck(segments, net_id, pad_layer, config, pcb_data=None):
+    """Refuse a narrow plane tap that breaks the pad entry under off; record every necked tap."""
     try:
         net_w = config.get_net_track_width(net_id, pad_layer)
     except Exception:                                          # noqa: BLE001
         return segments
     if not segments or net_w <= config.track_width + 1e-9:
         return segments
+
     from fab_tiers import may_narrow, note_narrowing
     allowance = defaults.PAD_ENTRY_NECK_MM
     length = sum(math.hypot(s['end'][0] - s['start'][0], s['end'][1] - s['start'][1])
                  for s in segments)
-    if not may_narrow() and length > allowance + 1e-9:
+    fits = length <= allowance + 1e-9
+    if fits and pcb_data is not None and not may_narrow():
+        from pcb_modification import NarrowPieces
+        (sx, sy), (ex, ey) = segments[0]['start'], segments[-1]['end']
+        # merge_close_same_net_vias merges same-net vias this close, joining the copper at both
+        joins = []
+        for v in pcb_data.vias:
+            d = math.hypot(v.x - sx, v.y - sy)
+            if (v.net_id == net_id and 1e-4 < d
+                    < (config.via_drill + v.drill) / 2 + config.hole_to_hole_clearance):
+                joins.append((v.x, v.y, d))
+        pieces = NarrowPieces(pcb_data.pads_by_net, net_id, pad_layer, net_w,
+                              pcb_data.segments)
+        fits = pieces.fits(length, sx, sy, ex, ey, joins)
+    if not may_narrow() and not fits:
         print(f"    {YELLOW}plane tap for net {net_id} refused: {length:.2f}mm at "
-              f"{config.track_width:g}mm exceeds the {allowance:g}mm pad-entry "
-              f"allowance for a {net_w:g}mm net (--escalation off){RESET}")
+              f"{config.track_width:g}mm makes a narrow piece beyond the "
+              f"{allowance:g}mm pad-entry allowance for a {net_w:g}mm net "
+              f"(--escalation off){RESET}")
         return None
+
     note_narrowing(net_id, 'track_width', net_w, config.track_width, 'plane tap')
     return segments
 
@@ -589,7 +602,8 @@ def route_via_to_pad(
     max_iterations: int = 10000,
     verbose: bool = False,
     return_blocked_cells: bool = False,
-    router: Optional[GridRouter] = None
+    router: Optional[GridRouter] = None,
+    pcb_data: Optional[PCBData] = None,
 ) -> Optional[List[Dict]]:
     """
     Route from via position to pad center using A* pathfinding.
@@ -696,7 +710,8 @@ def route_via_to_pad(
     routing_obstacles.clear_source_target_cells()
 
     # Convert path to segments
-    segments = _path_to_segments(path, via_pos, pad, pad_layer, net_id, config, coord)
+    segments = _path_to_segments(path, via_pos, pad, pad_layer, net_id, config, coord,
+                                 pcb_data)
     if segments is None:
         if return_blocked_cells:
             return RouteResult(segments=None, blocked_cells=[], success=False)
@@ -718,6 +733,7 @@ def route_multi_source_to_pad(
     verbose: bool = False,
     return_blocked_cells: bool = False,
     router: Optional[GridRouter] = None,
+    pcb_data: Optional[PCBData] = None,
 ):
     """Route a trace from `pad` to ANY of `candidate_positions` in ONE A* (#259).
 
@@ -807,7 +823,8 @@ def route_multi_source_to_pad(
     if verbose and len(source_cells) > 1:
         print(f"[multi-source {len(source_cells)} cand, {iterations}it]", end=" ")
 
-    segments = _path_to_segments(path, via_pos, pad, pad_layer, net_id, config, coord)
+    segments = _path_to_segments(path, via_pos, pad, pad_layer, net_id, config, coord,
+                                 pcb_data)
     if segments is None:
         if return_blocked_cells:
             return RouteResult(segments=None, blocked_cells=[], success=False), None
@@ -2124,11 +2141,35 @@ def _neck_plane_segments(all_new_segments, pcb_data, clearance, all_layers,
     return necked
 
 
+def _exact_net_widths(config, pcb_data, layers, track_width,
+                      power_nets=None, power_nets_widths=None):
+    """Under --escalation off, the (class, power) widths above ``track_width`` by net id; else None."""
+    from fab_tiers import may_narrow
+    if may_narrow():
+        return None
+    class_w = {}
+    rules = getattr(config, 'rules', None)
+    for nid in (pcb_data.nets if rules is not None else ()):
+        try:
+            w, _ = rules.track_draw_widths(nid, layers)
+        except Exception:                                      # noqa: BLE001
+            w = None
+        if w and w > track_width + 1e-9:
+            class_w[nid] = w
+    power_w = {}
+    if power_nets and power_nets_widths and len(power_nets) == len(power_nets_widths):
+        from net_queries import identify_power_nets
+        power_w = {n: w for n, w in identify_power_nets(
+            pcb_data, power_nets, power_nets_widths).items() if w > track_width + 1e-9}
+    return class_w, power_w
+
+
 def _finalize_plane_copper(all_new_segments, all_new_vias, pcb_data, clearance,
                            all_layers, track_width, grid_step, via_size,
                            via_drill, hole_to_hole_clearance,
                            net_clearances=None, strip_sink=None,
-                           same_net_pad_clearance=None):  # #581
+                           same_net_pad_clearance=None,  # #581
+                           net_widths=None):
     """Run the full pre-write cleanup pipeline on plane tap copper and return the
     resulting all_new_segments.
 
@@ -2194,6 +2235,11 @@ def _finalize_plane_copper(all_new_segments, all_new_vias, pcb_data, clearance,
         cfg_sj = GridRouteConfig(track_width=track_width, clearance=clearance,
                                  grid_step=grid_step, via_size=via_size,
                                  via_drill=via_drill, layers=all_layers)
+        # (class, power) widths per net, which bound a bridge under
+        # --escalation off (_exact_net_widths)
+        if net_widths:
+            cfg_sj.net_track_widths = dict(net_widths[0])
+            cfg_sj.power_net_widths = dict(net_widths[1])
         from kicad_dru import install_layer_clearances, install_track_clearances
         install_layer_clearances(cfg_sj, None, None, pcb_data)  # #498
         # #1602: and the track/scoped channels (#1135/#1491): a bridge is a
@@ -3708,6 +3754,9 @@ def create_plane(
     # on seg-vs-seg pairs; the effective map over the nets this step pours.
     install_track_clearances(config, None, input_file, pcb_data,
                              routed_net_ids=net_ids)
+    # under off, the cleanup's bridges are bounded against every net's width
+    _exact_widths = _exact_net_widths(config, pcb_data, all_layers, track_width,
+                                      power_nets, power_nets_widths)
     # Cross-class clearance (#434, mirrors batch_route/repair): auto-read the
     # board's non-Default netclasses from the INPUT's sibling .kicad_pro when
     # no map was passed, so tap tracks/vias and blocker reroutes honor KiCad's
@@ -4299,7 +4348,8 @@ def create_plane(
         all_new_segments, all_new_vias, pcb_data, clearance, all_layers,
         track_width, grid_step, via_size, via_drill, hole_to_hole_clearance,
         net_clearances=net_clearances, strip_sink=_finalize_strips,
-        same_net_pad_clearance=same_net_pad_clearance)  # #581
+        same_net_pad_clearance=same_net_pad_clearance,  # #581
+        net_widths=_exact_widths)
 
     # Via-in-pad / via-in-paste is a FAB requirement this run may just have
     # created (#489 §8, #962). It is DECLARED on the via itself, as

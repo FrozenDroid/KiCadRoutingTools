@@ -1276,6 +1276,8 @@ def try_tap_pad(
     result.via / result.segments to its output lists and to pcb_data.
     """
     # Imported lazily: route_planes imports this module at top level.
+    from functools import partial
+    from types import SimpleNamespace
     from route_planes import (find_via_position, route_via_to_pad,
                               route_multi_source_to_pad)
 
@@ -1333,6 +1335,12 @@ def try_tap_pad(
                    pad.global_y + half_size + _ITEM_MARGIN)
             if _segment_overlaps_window(seg, *bbx):
                 local.segments.append(seg)
+
+    # a tap is charged against the window's narrow copper, this run's included
+    tap_board = SimpleNamespace(segments=local.segments, vias=local.vias,
+                                pads_by_net=pcb_data.pads_by_net)
+    route_via_to_pad = partial(route_via_to_pad, pcb_data=tap_board)
+    route_multi_source_to_pad = partial(route_multi_source_to_pad, pcb_data=tap_board)
 
     wkey = _tap_window_key(local, pcb_data) if _TAP_MAP_CACHE_SIZE > 0 else None
 

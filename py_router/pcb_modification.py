@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections import defaultdict
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
 from kicad_parser import PCBData, Segment, Via, is_immutable_copper
@@ -580,6 +581,70 @@ def length_graded_net_ids(pcb_data: PCBData, config) -> set:
     return ids
 
 
+class NarrowPieces:
+    """The connected pieces of one net's copper narrower than ``net_w`` on one layer."""
+
+    def __init__(self, pads_by_net, net_id, layer, net_w, segments):
+        self.pads = pads_by_net.get(net_id, [])
+        self.layer = layer
+        self.parent, self.length, self.far = {}, defaultdict(float), set()
+        seen = set()
+        for s in segments:
+            if (id(s) in seen or s.net_id != net_id or s.layer != layer
+                    or s.width >= net_w - 1e-9):
+                continue
+            seen.add(id(s))
+            self.add(s.start_x, s.start_y, s.end_x, s.end_y)
+
+    def near_pad(self, x, y):
+        from routing_defaults import PAD_ENTRY_NECK_MM
+        from kicad_parser import pad_is_plated_through
+        from check_drc import point_to_pad_distance
+        for p in self.pads:
+            pl = getattr(p, 'layers', None) or ()
+            if ((self.layer in pl or '*.Cu' in pl or pad_is_plated_through(p))
+                    and point_to_pad_distance(x, y, p) <= PAD_ENTRY_NECK_MM + 1e-9):
+                return True
+        return False
+
+    def find(self, x, y):
+        q = (round(x, 3), round(y, 3))
+        par = self.parent
+        par.setdefault(q, q)
+        while par[q] != q:
+            par[q] = par[par[q]]
+            q = par[q]
+        return q
+
+    def add(self, x1, y1, x2, y2):
+        ra, rb = self.find(x1, y1), self.find(x2, y2)
+        if ra != rb:
+            self.parent[rb] = ra
+            self.length[ra] += self.length.pop(rb, 0.0)
+            if rb in self.far:
+                self.far.discard(rb)
+                self.far.add(ra)
+
+        self.length[ra] += math.hypot(x2 - x1, y2 - y1)
+        if not (self.near_pad(x1, y1) and self.near_pad(x2, y2)):
+            self.far.add(ra)
+
+    def fits(self, length, x1, y1, x2, y2, joins=()):
+        """Whether new narrow copper of ``length`` mm between two ends stays a pad entry."""
+        from routing_defaults import PAD_ENTRY_NECK_MM
+        xy = [(x1, y1), (x2, y2)]
+        roots = {self.find(x, y): 0.0 for x, y in xy}
+
+        # the piece at each (x, y, d) of ``joins`` joins too; d counts as narrow length
+        for x, y, d in joins:
+            r = self.find(x, y)
+            roots[r] = min(d, roots.get(r, d))
+        total = length + sum(self.length.get(r, 0.0) + d for r, d in roots.items())
+        return (total <= PAD_ENTRY_NECK_MM + 1e-9
+                and not any(r in self.far for r in roots)
+                and all(self.near_pad(x, y) for x, y in xy))
+
+
 def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
                       clearance: float = None) -> int:
     """Bridge same-net SOFT JOINTS with a TINY coincident segment (#soft-joint).
@@ -750,6 +815,64 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
             [Segment(start_x=x1, start_y=y1, end_x=x2, end_y=y2, width=w,
                      layer=layer, net_id=nid)]))
 
+    # Some plane-flow callers pass a minimal namespace config with no
+    # track_width (only clearance); fall back to the stock default.
+    _vp_tw = getattr(config, 'track_width', 0) or 0.127
+    # Under off, a bridge on a wide net is narrow only as a pad entry (NarrowPieces).
+    from fab_tiers import may_narrow, note_narrowing
+    _exact = not may_narrow()
+    _pieces = {}   # (net, layer) -> NarrowPieces
+
+    def _net_width(nid, layer):
+        try:
+            return float(config.get_net_track_width(nid, layer))
+        except Exception:                                  # noqa: BLE001
+            return None   # a config without per-net widths
+
+    def _narrow_pieces(nid, layer, net_w):
+        if (nid, layer) not in _pieces:
+            extra = [s for r in results for s in (r.get('new_segments') or ())
+                     if isinstance(s, Segment)]
+            _pieces[(nid, layer)] = NarrowPieces(
+                pcb_data.pads_by_net, nid, layer, net_w, list(pcb_data.segments) + extra)
+        return _pieces[(nid, layer)]
+
+    def _bridge_width(nid, layer, x1, y1, x2, y2, w, fits, try_full=True):
+        """The width to lay a bridge at, or None for no bridge. ``fits(width)``
+        is the caller's own gate for the copper."""
+        net_w = _net_width(nid, layer) if _exact else None
+        if net_w is None or net_w <= _vp_tw + 1e-9 or w >= net_w - 1e-9:
+            return w if fits(w) else None
+
+        if try_full and clears(nid, x1, y1, x2, y2, layer, net_w):
+            return net_w
+
+        pieces = _narrow_pieces(nid, layer, net_w)
+        if (not pieces.fits(math.hypot(x2 - x1, y2 - y1), x1, y1, x2, y2)
+                or not fits(w)):
+            return None
+
+        pieces.add(x1, y1, x2, y2)
+        note_narrowing(nid, 'track_width', net_w, w, 'cleanup bridge')
+        return w
+
+    def _pad_entry_point(vx, vy, pad, w):
+        """Where a via->pad bridge of width ``w`` ends as a pad entry: on the
+        line to the pad's centre, ``w``/2 past the point it enters the pad."""
+        cx, cy = pad.global_x, pad.global_y
+        length = math.hypot(cx - vx, cy - vy)
+        if length < 1e-9 or point_to_pad_distance(vx, vy, pad) <= 0.0:
+            return cx, cy
+        lo, hi = 0.0, 1.0
+        for _ in range(40):
+            mid = (lo + hi) / 2
+            if point_to_pad_distance(vx + mid * (cx - vx), vy + mid * (cy - vy), pad) > 0.0:
+                lo = mid
+            else:
+                hi = mid
+        t = min(1.0, hi + (w / 2) / length)
+        return vx + t * (cx - vx), vy + t * (cy - vy)
+
     new_conns = []
     for (net_id, layer), ends in dangles.items():
         used = set()
@@ -768,9 +891,11 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
                 gap = math.hypot(xi - xj, yi - yj)
                 cap = (wi + wj) / 2.0
                 if SOFT_JOINT_MIN_GAP < gap < cap - 1e-6:
-                    w = min(wi, wj)
-                    if not (inside_flank((oi, oj), xi, yi, xj, yj, w)
-                            or clears(net_id, xi, yi, xj, yj, layer, w)):
+                    w = _bridge_width(
+                        net_id, layer, xi, yi, xj, yj, min(wi, wj),
+                        lambda _w: (inside_flank((oi, oj), xi, yi, xj, yj, _w)
+                                    or clears(net_id, xi, yi, xj, yj, layer, _w)))
+                    if w is None:
                         continue
                     new_conns.append(Segment(start_x=xi, start_y=yi, end_x=xj,
                                              end_y=yj, width=w, layer=layer, net_id=net_id))
@@ -789,9 +914,6 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
     # with one endpoint on the barrel and the other inside the pad -- every
     # healthy dogbone) are skipped.
     via_pad_conns = []
-    # Some plane-flow callers pass a minimal namespace config with no
-    # track_width (only clearance); fall back to the stock default.
-    _vp_tw = getattr(config, 'track_width', 0) or 0.127
     for vp_net, vobjs in vias_by_net.items():
         if scope_net_ids is not None and vp_net not in scope_net_ids:
             continue
@@ -837,13 +959,23 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
                         break
                 if served:
                     continue
-                w2 = min(_vp_tw, p.size_x, p.size_y, 2 * vr)
-                if not clears(vp_net, vx, vy, p.global_x, p.global_y,
-                              vp_layer, w2):
+                tx, ty = p.global_x, p.global_y
+                w0 = min(_vp_tw, p.size_x, p.size_y, 2 * vr)
+                _nw = _net_width(vp_net, vp_layer) if _exact else None
+                if _nw is not None and _nw > _vp_tw + 1e-9:
+                    # narrowed to the pad or via, it stops just inside the pad
+                    w0 = min(_nw, p.size_x, p.size_y, 2 * vr)
+                    if w0 < _nw - 1e-9:
+                        tx, ty = _pad_entry_point(vx, vy, p, w0)
+                w2 = _bridge_width(
+                    vp_net, vp_layer, vx, vy, tx, ty, w0,
+                    lambda _w: clears(vp_net, vx, vy, tx, ty, vp_layer, _w),
+                    try_full=False)
+                if w2 is None:
                     continue  # bridge would graze foreign copper: leave for DRC
                 via_pad_conns.append(Segment(
                     start_x=vx, start_y=vy,
-                    end_x=p.global_x, end_y=p.global_y,
+                    end_x=tx, end_y=ty,
                     width=w2, layer=vp_layer, net_id=vp_net))
 
     # Terminal corner-graze web (issue #416): a degree-1 free end whose cap
