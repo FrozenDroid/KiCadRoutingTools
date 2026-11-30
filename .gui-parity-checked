@@ -1,3 +1,14 @@
+f0e896a747bd0fb50bfbc9dbb56233b858c3be70 2026-11-30 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Gate record for the FrozenDroid fork release v0.24.2+verdigris.2 (a CLI build for
+Verdigris), a hand audit of the range 8a079a21..f0e896a7: one commit that
+keeps new copper at its net class width under --escalation off.
+(A) Flags and results data: the commit adds no CLI flag and no results-data
+  key. Its changes (close_soft_joints, _bound_tap_neck, _exact_net_widths,
+  preserve_reconcile_widths, plane_pad_tap) run inside batch_route, which the
+  GUI calls too, so a GUI route with the escalation policy off gets them.
+(B) GATES: tests/gui_parity was not run for this release; the wx gates open
+  windows on the desktop of the machine that runs them.
+
 f02bd541a897fb2fe19e6c6400a4ea27447cc7d6 2026-11-30 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
 Gate record for the FrozenDroid fork release v0.24.2+verdigris.1 (a CLI
 build for Verdigris), not a manual audit. Range a4bd19216..f02bd541a:
