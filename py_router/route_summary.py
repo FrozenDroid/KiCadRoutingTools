@@ -40,7 +40,8 @@ __all__ = ['merge_summaries', 'merge_route_summaries', 'summary_min',
            'apply_improvement_gate', 'SHIPPED_RULES_RE',
            'sink_summary', 'restamp_shipped_rules',
            'apply_shipped_rules', 'SHIPPED_AUDIT_RE',
-           'DESIGN_RULES_PER_RUN', 'STEP_RULE_KEYS', 'stamp_design_rules']
+           'DESIGN_RULES_PER_RUN', 'STEP_RULE_KEYS', 'stamp_design_rules',
+           'shipped_log']
 
 SUMMARY_RE = re.compile(r'JSON_SUMMARY: (\{.*\})')
 # #962: `fab_notes`' ship-time via_in_pad record, printed after the summaries
@@ -725,11 +726,36 @@ def _apply_regrade(merged: Dict, regrade: Dict, summaries: List[Dict]) -> None:
         merged['regrade']['exact_open'] = dict(regrade['exact_open'])
 
 
+# (prefix of a retry child's log lines, line the parent prints when it ships
+# the child's board and --json-out). route.py's _retry_plane_cut and
+# _finish_guide_plan print both.
+_RETRIES = (('  [guide retry] ',
+             'Guide plan: shipped the run without the guides'),
+            ('  [retry] ', 'Plane cut (#277): kept the reversed order'))
+
+
+def shipped_log(log: str) -> str:
+    """`log` cut down to the lines of the run whose board shipped, with the
+    retry prefixes removed. When the parent kept its own board, no line of a
+    retry child stays. When it kept a child's board, no line of its own
+    stays. A guide-plan retry runs after a plane-cut retry, so its verdict
+    wins. A child's log can hold a retry of its own."""
+    lines = log.splitlines(keepends=True)
+    own = [l for l in lines if not l.startswith(tuple(p for p, _ in _RETRIES))]
+    for prefix, kept in _RETRIES:
+        if any(l.startswith(kept) for l in own):
+            return shipped_log(''.join(l[len(prefix):] for l in lines
+                                       if l.startswith(prefix)))
+    return ''.join(own)
+
+
 def merge_route_summaries(log: str) -> Optional[Dict]:
     """`merge_summaries` for a caller that only has the log text.
 
-    Returns None when the log carries no summary at all.
+    Reads only the run whose board shipped (`shipped_log`). Returns None when
+    the log carries no summary at all.
     """
+    log = shipped_log(log)
     raw = SUMMARY_RE.findall(log)
     if not raw:
         return None

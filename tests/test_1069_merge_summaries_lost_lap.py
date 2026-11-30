@@ -266,7 +266,10 @@ def test_e2e_invariant_with_in_run_plane_finalize():
             log = r.stdout
         assert os.path.isfile(js), "--json-out wrote no file"
         doc = json.load(open(js, encoding='utf-8'))
-        raw = [json.loads(x) for x in route_summary.SUMMARY_RE.findall(log)]
+        # The summaries of the run that shipped, without those of a plane-cut
+        # retry's child (#277) that the router did not keep.
+        raw = [json.loads(x) for x in route_summary.SUMMARY_RE.findall(
+            route_summary.shipped_log(log))]
         assert len(raw) >= 2, (
             f"the chain printed {len(raw)} JSON_SUMMARY line(s); it no longer "
             f"exercises nested sub-runs, so this check tests nothing")
