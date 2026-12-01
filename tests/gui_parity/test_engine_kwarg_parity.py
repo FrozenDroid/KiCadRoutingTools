@@ -99,6 +99,9 @@ CLI_ONLY_OK = {
     # so the GUI routes with both at their defaults (surcharge off).
     "diagonal_cost": "opt-in CLI knob; no GUI control yet, the GUI routes with it off",
     "diagonal_chamfer": "used only with diagonal_cost, which the GUI leaves off",
+    # --centre-ends: an opt-in for callers that apply the routed board elsewhere
+    # (Verdigris); no GUI control yet, so the GUI routes with it off.
+    "centre_ends": "opt-in CLI knob; no GUI control yet, the GUI routes with it off",
     # (net_name_patterns was exempted here as "the GUI has no raw globs".
     # REVERSED: ai_plan resolving a plan's globs to exact names BEFORE the
     # call is not the reason the exemption is safe, it is the reason it was

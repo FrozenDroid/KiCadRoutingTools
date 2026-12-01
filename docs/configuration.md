@@ -1035,6 +1035,7 @@ See [Rip-Up and Reroute](rip-up-reroute.md) for how failed routes trigger rip-up
 | `--schematic-dir` | - | Directory of `.kicad_sch` files to update with the pad swaps made (default: no schematic update) |
 | `--smoothing` / `--no-smoothing` | on | `route.py`: collapse grid-A* staircase micro-jogs into octolinear shortcuts (#536). `KICAD_SMOOTH_ROUTE=0/1` overrides either way |
 | `--keep-input-copper` | off | Treat the input file's own copper as read-only in the post-route cleanup: no pass removes or rewrites it, only this run's copper, including stubs of nets this run failed to route. For chains whose earlier steps author copper (fanout stubs, hand routes) a later step must see verbatim. Off: dead input stubs on in-scope nets are swept (#84) |
+| `--centre-ends` | off | `route.py`: end each track the run lays on a pad or via at its centre. After the end-of-run cleanups, a connector at the track's width runs from the end nearest the centre to the centre, or as far toward it as clearance allows. An end narrower than its net's track width, a pad whose centre lies outside its copper, and a connector the exact clearance gate refuses outright keep the end where it is. The router's grid otherwise leaves such ends off the centre, which KiCad's `track_not_centered_on_via` reports at a via |
 
 The options above are on both `route.py` and `route_diff.py` unless marked.
 

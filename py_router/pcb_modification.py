@@ -1164,6 +1164,102 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
     return len(new_conns) + len(web_conns) + len(via_pad_conns) + len(centre_conns)
 
 
+def centre_track_ends(pcb_data: PCBData, scope_net_ids, owned_ids, config) -> List[Segment]:
+    """Connectors that carry this run's track ends on to the centre of the
+    same-net pad or via they end on (--centre-ends).
+
+    The router ends a track on its grid, so an end on a pad or via lies off
+    its centre: connected, as KiCad grades copper, but off the centre where a
+    designer expects it, and KiCad's track_not_centered_on_via reports it at
+    a via. Each pad and via of a net in
+    `scope_net_ids` that a track end of `owned_ids` reaches on a layer
+    (`endpoint_reaches_pad` / `endpoint_reaches_via`), where no track of the
+    net ends at its centre on that layer, gets one connector at the end's
+    width, from the end nearest the centre. An end narrower than its net's
+    track width, a pad entry the router necked, keeps its place. A connector
+    that `_neck_zone_exact_fits` refuses stops at the farthest point toward
+    the centre that it accepts, and is left out when that is the end itself.
+    A pad whose centre lies outside its copper keeps its ends.
+
+    The connectors join pcb_data.segments and are returned."""
+    from check_drc import point_to_pad_distance, copper_keepout_gate
+    from single_ended_routing import _neck_zone_exact_fits
+    copper = list(getattr(pcb_data.board_info, 'copper_layers', None) or ())
+    keepout = copper_keepout_gate(pcb_data)
+
+    def clears(nid, x1, y1, x2, y2, layer, w):
+        c = Segment(start_x=x1, start_y=y1, end_x=x2, end_y=y2, width=w, layer=layer, net_id=nid)
+        return (_neck_zone_exact_fits(c, pcb_data, nid, config)
+                and not (keepout and keepout([c])))
+
+    def net_width(nid, layer):
+        try:
+            return float(config.get_net_track_width(nid, layer))
+        except Exception:                                  # noqa: BLE001
+            return 0.0   # a config without per-net widths
+
+    def rk(x, y):
+        return (round(x, 4), round(y, 4))
+
+    vertices = set()
+    ends = defaultdict(list)
+    for s in pcb_data.segments:
+        if s.net_id not in scope_net_ids or getattr(s, 'graphic', False):
+            continue
+        for x, y in ((s.start_x, s.start_y), (s.end_x, s.end_y)):
+            vertices.add((s.net_id, s.layer, rk(x, y)))
+            if id(s) in owned_ids and not _sense_copper(s):
+                ends[(s.net_id, s.layer)].append((x, y, s.width))
+
+    targets = defaultdict(list)
+    for nid in scope_net_ids:
+        for p in pcb_data.pads_by_net.get(nid, []):
+            if _sense_copper(p) or point_to_pad_distance(p.global_x, p.global_y, p) > 0.0:
+                continue
+            targets[nid].append((p.global_x, p.global_y,
+                                 lambda x, y, r, layer, p=p: endpoint_reaches_pad(x, y, r, (layer,), p)))
+    for v in pcb_data.vias:
+        if v.net_id in scope_net_ids and not _sense_copper(v):
+            targets[v.net_id].append((v.x, v.y, lambda x, y, r, layer, v=v: endpoint_reaches_via(
+                x, y, r, v, (layer,), copper)))
+
+    added = []
+    for (nid, layer), layer_ends in ends.items():
+        for cx, cy, reaches in targets.get(nid, ()):
+            if (nid, layer, rk(cx, cy)) in vertices:
+                continue
+            on = [e for e in layer_ends
+                  if e[2] >= net_width(nid, layer) - 1e-6 and reaches(e[0], e[1], e[2] / 2.0, layer)]
+            if not on:
+                continue
+            ex, ey, w = min(on, key=lambda e: math.hypot(e[0] - cx, e[1] - cy))
+            length = math.hypot(cx - ex, cy - ey)
+            if length < 1e-4:
+                continue
+
+            if clears(nid, ex, ey, cx, cy, layer, w):
+                tx, ty = cx, cy
+            else:
+                lo, hi = 0.0, 1.0
+                for _ in range(20):
+                    mid = (lo + hi) / 2.0
+                    if clears(nid, ex, ey, ex + mid * (cx - ex), ey + mid * (cy - ey), layer, w):
+                        lo = mid
+                    else:
+                        hi = mid
+                if lo * length < 1e-3:
+                    continue
+                tx, ty = ex + lo * (cx - ex), ey + lo * (cy - ey)
+
+            c = Segment(start_x=ex, start_y=ey, end_x=tx, end_y=ty, width=w, layer=layer, net_id=nid)
+            added.append(c)
+            pcb_data.segments.append(c)
+            # A via in a pad shares the pad's centre: one connector, also a
+            # partial one, serves both.
+            vertices.add((nid, layer, rk(cx, cy)))
+    return added
+
+
 # ---------------------------------------------------------------------------
 # Corner-graze terminal joint web (issue #416)
 # ---------------------------------------------------------------------------
