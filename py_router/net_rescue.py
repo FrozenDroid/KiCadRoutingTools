@@ -55,6 +55,7 @@ from geometry_utils import UnionFind
 from routing_state import record_net_event
 from terminal_colors import RED, GREEN, YELLOW, RESET
 from keep_away import stamp_keep_away   # #1146
+from pcb_modification import narrow_beyond_pad_entry
 
 
 # ---------------------------------------------------------------------------
@@ -1253,8 +1254,9 @@ def cap_move_reweld_spec(config, pcb_data, moves) -> dict:
     (`gui_utils.run_kicad_oracle_on_live_board`). One builder, so the
     re-welds cannot be priced differently. Each move gains `net_names`. The
     per-net maps travel by NAME (#1133, #1137): the oracle re-parses its
-    board, and the GUI's staged save numbers its nets afresh. The widths are
-    the power widths only, as the CLI's re-weld has always passed."""
+    board, and the GUI's staged save numbers its nets afresh. The widths and
+    vias are each net's own (ORACLE_WIDTH_MAPS), as the plane finalize's
+    oracle leg passes them."""
     from kicad_oracle import oracle_net_widths_by_name
     out = []
     for mv in moves or []:
@@ -1280,8 +1282,7 @@ def cap_move_reweld_spec(config, pcb_data, moves) -> dict:
         'layers': list(config.layers or []),
         'layer_costs': (list(config.layer_costs)
                         if getattr(config, 'layer_costs', None) else []),
-        'net_widths_by_name': oracle_net_widths_by_name(
-            config, pcb_data.nets, fields=('power_net_widths',)),
+        'net_widths_by_name': oracle_net_widths_by_name(config, pcb_data.nets),
         'net_clearances_by_name': config.net_clearances_by_name(pcb_data.nets),
         # #1290: the run's resolved edge floor and #581 same-net pad via
         # clearance -- a re-weld is this run's copper like any other.
@@ -1421,6 +1422,11 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
         if env_knobs.BARE_PAD_ESCAPE:
             from plane_pad_tap import tap_pad_with_escalation
             from kicad_parser import Segment as _Seg, Via as _Via
+            # the escape's vias are the net's own (its class or rule size), as
+            # its routed vias are; the config carries it for the via halo too
+            _nvs, _nvd = config.net_via(net_id)
+            _vcfg = (config if (_nvs, _nvd) == (config.via_size, config.via_drill)
+                     else replace(config, via_size=_nvs, via_drill=_nvd))
             try:
                 from check_drc import make_off_board_test
                 _off_board = make_off_board_test(pcb_data.board_info)
@@ -1470,13 +1476,28 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                                if _cu else config.track_width)
                 except Exception:                              # noqa: BLE001
                     _fan_tw = config.track_width
+                _tr = None
                 try:
-                    _tr = tap_pad_with_escalation(
-                        _pad, _cu[0] if _cu else None, net_id, pcb_data,
-                        config, max_search_radius=1.5,
-                        via_size=config.via_size,
-                        via_drill=config.via_drill,
-                        verbose=False, fine_for_all=True)
+                    from fab_tiers import may_narrow
+                    _own_w = config.get_net_track_width(
+                        net_id, _cu[0] if _cu else config.layers[0])
+                    if not may_narrow() and _own_w > config.track_width + 1e-9:
+                        # under off, the net's own width first, where it fits
+                        _tr = tap_pad_with_escalation(
+                            _pad, _cu[0] if _cu else None, net_id, pcb_data,
+                            replace(_vcfg, track_width=_own_w),
+                            max_search_radius=1.5, via_size=_nvs, via_drill=_nvd,
+                            verbose=False, try_default=True)
+                except Exception:                              # noqa: BLE001
+                    _tr = None
+                try:
+                    if not _tr or not _tr.success:
+                        _tr = tap_pad_with_escalation(
+                            _pad, _cu[0] if _cu else None, net_id, pcb_data,
+                            _vcfg, max_search_radius=1.5,
+                            via_size=_nvs,
+                            via_drill=_nvd,
+                            verbose=False, fine_for_all=True)
                 except Exception:
                     _tr = None
                 if not _tr or not _tr.success:
@@ -1508,8 +1529,8 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                                     layers=list(config.layers),
                                     track_width=_fan_tw,
                                     clearance=config.clearance,
-                                    via_size=config.via_size,
-                                    via_drill=config.via_drill,
+                                    via_size=_nvs,
+                                    via_drill=_nvd,
                                     escape_method='dogbone',
                                     layer_costs=getattr(config,
                                                         'layer_costs',
@@ -1556,8 +1577,8 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                                     layers=list(config.layers),
                                     track_width=_fan_tw,
                                     clearance=config.clearance,
-                                    via_size=config.via_size,
-                                    via_drill=config.via_drill,
+                                    via_size=_nvs,
+                                    via_drill=_nvd,
                                     escape_method='dogbone',
                                     layer_costs=getattr(
                                         config, 'layer_costs', None),
@@ -1674,7 +1695,7 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                         if _short666 is None:
                             for _v6 in _gvias:
                                 if not _vc666(pcb_data, _v6.x, _v6.y,
-                                              config, net_id):
+                                              _vcfg, net_id):
                                     _short666 = 'via'
                                     break
                     # ...and against EACH OTHER (#1070): _via_site_clear sees
@@ -1725,6 +1746,10 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                         from check_drc import hole_rule_refusal
                         _ko666 = hole_rule_refusal(
                             pcb_data, getattr(config, 'rules', None), _gsegs, _gvias)
+                    if not _ko666 and narrow_beyond_pad_entry(
+                            pcb_data, net_id, _gsegs, config):
+                        _ko666 = (f"track below the net's width beyond a pad "
+                                  f"entry, --escalation off")
                     if _ko666:
                         print(f"    bare-ball escape: "
                               f"{_pad.component_ref}.{_pad.pad_number} "
@@ -1779,6 +1804,10 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                 from check_drc import hole_rule_refusal
                 _hr1853 = hole_rule_refusal(pcb_data, getattr(config, 'rules', None),
                                             _tsegs, _tvias)
+                if not _hr1853 and narrow_beyond_pad_entry(pcb_data, net_id,
+                                                           _tsegs, config):
+                    _hr1853 = ("track below the net's width beyond a pad "
+                               "entry, --escalation off")
                 if _hr1853:
                     print(f"    bare-ball escape: {_pad.component_ref}."
                           f"{_pad.pad_number} declined ({_hr1853})")
