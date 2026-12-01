@@ -1,3 +1,15 @@
+0a6feba17f667596c1683bb859208e32440ef36f 2026-12-01 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Gate record for the FrozenDroid fork release v0.24.2+verdigris.5 (a CLI build for
+Verdigris), a hand audit of the range 1937b9ec..0a6feba1: one commit.
+0a6feba1 adds --centre-ends, a last end-of-run pass that lays a connector from a
+track end to the centre of the pad or via it reaches.
+(A) Flags and results data: --centre-ends is a new opt-in CLI flag with no GUI
+  control; the GUI routes with it off. Both parity gates list it as CLI-only.
+  Its connectors go into results data as new_segments with cleanup
+  'centre_ends'; no new key.
+(B) GATES: tests/gui_parity test_engine_kwarg_parity and
+  test_manifest_plan_parity pass with the commit.
+
 e7a8001a2c24a24baca6af4c462c136810ac9844 2026-12-01 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
 Gate record for the FrozenDroid fork release v0.24.2+verdigris.4 (a CLI build for
 Verdigris), a hand audit of the range ddf21ecc..e7a8001a: two commits.
