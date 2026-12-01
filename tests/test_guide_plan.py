@@ -8,7 +8,8 @@
     together, and at a layer change fan out at 45 degrees or less to a row of
     vias at via pitch. No two nets come within clearance of each other, for
     bundles of two to four nets. A layer change on a corner, a reversal and
-    a corner too tight for the bundle are refused.
+    a corner too tight for the bundle are refused; a guide of one net may
+    change layer on a corner, with its via there.
   - HOLD: guide copper stays held after the writer's 6-decimal round trip.
   - CLEARANCE: guide copper over another net's pad, or past the board edge,
     is not laid; the report gives the place.
@@ -217,6 +218,14 @@ def test_held_copper_stays_held_after_the_writers_round_trip(no_holds_left_behin
                                            width=0.25, layer="F.Cu", net_id=1))
 
 
+def test_single_net_guide_changes_layer_on_a_corner():
+    g = _guide(["A"], [{"layer": "B.Cu", "points": [[0, 0], [5, 0]]},
+                       {"layer": "F.Cu", "points": [[5, 5]]}])
+    nc = guide_copper(g, {"A": RULE})["A"]
+    assert nc.vias == [(5.0, 0.0)]
+    assert nc.segments == [(0.0, 0.0, 5.0, 0.0, "B.Cu"), (5.0, 0.0, 5.0, 5.0, "F.Cu")]
+
+
 def test_layer_change_without_room_is_refused():
     g = _guide(["A", "B"], [{"layer": "B.Cu", "points": [[0, 0], [0.2, 0]]},
                             {"layer": "F.Cu", "points": [[5, 0]]}])
@@ -320,6 +329,30 @@ def test_guide_via_with_no_room_to_leave_its_own_pad_is_blocked():
     (row,) = lay.rows
     assert row["status"] == "blocked" and "pad PA1.1 of its own net" in row["detail"], row
     assert "moved" not in row["detail"]
+
+
+def test_layer_change_on_a_corner_does_not_move():
+    # the corner at (5, 2.3) is inside A's pad: the via cannot leave it
+    with tempfile.TemporaryDirectory() as tmp:
+        lay = _wall_lay(tmp, [{"nets": ["A"], "stretches": [
+            {"layer": "B.Cu", "points": [[8, 2.3], [5, 2.3]]},
+            {"layer": "F.Cu", "points": [[5, 4.0]]}]}], snpc=0.001)
+    (row,) = lay.rows
+    assert row["status"] == "blocked" and "pad PA1.1 of its own net" in row["detail"], row
+    assert "moved" not in row["detail"]
+
+
+def test_layer_change_on_a_corner_stays_while_a_straight_one_nearby_may_move():
+    # the corner at (5, 2.3) is inside A's pad; the layer change 1 mm on,
+    # at (5, 3.3), sits on a straight piece and may move, the corner may not
+    with tempfile.TemporaryDirectory() as tmp:
+        lay = _wall_lay(tmp, [{"nets": ["A"], "stretches": [
+            {"layer": "B.Cu", "points": [[8, 2.3], [5, 2.3]]},
+            {"layer": "F.Cu", "points": [[5, 3.3]]},
+            {"layer": "B.Cu", "points": [[5, 4.5]]}]}], snpc=0.001)
+    (row,) = lay.rows
+    assert row["status"] == "blocked" and row["at"] == [5.0, 2.3], row
+    assert "pad PA1.1 of its own net" in row["detail"]
 
 
 def test_layer_change_moves_along_its_straight_piece_off_a_foreign_track():

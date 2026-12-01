@@ -1140,8 +1140,10 @@ normal routing, smoothing and chamfers included. Supported by `route.py` only.
 - The nets are listed from left to right as seen walking the guide from its first point
   to its last on the board viewed from the top.
 - A layer change must sit on a straight piece of the guide, with room for the fan-out on
-  both sides. A guide whose centreline cannot carry its nets (a layer change on a corner,
-  a piece too short for its corners, a reversal) is reported `invalid`.
+  both sides. A guide of one net may also change layer at a corner: its via then sits on
+  the corner, as a hand-routed via often does, and that layer change does not move. A guide
+  whose centreline cannot carry its nets (a layer change on a corner of a guide with two
+  nets or more, a piece too short for its corners, a reversal) is reported `invalid`.
 - To bring an inner-layer bundle to pads on an outer layer, end it with a short stretch on
   the outer layer: the vias then stand in a row at the junction.
 - A `pitch` below the smallest legal pitch makes the guide `invalid`. At the minimum, two

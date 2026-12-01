@@ -28,7 +28,9 @@ the guide invalid. A corner that
 turns by more than 45 degrees gets a chamfer on every net. At a layer change
 the vias stand in a row across the guide at via pitch, and the tracks fan out
 to them at 45 degrees or less. A layer change must sit on a straight piece of
-the guide, with room for the fan-out on both sides.
+the guide, with room for the fan-out on both sides. A guide of one net may
+also change layer at a corner: its via then sits on the corner, and that layer
+change does not move.
 
 route.py writes each net's guide copper into a staged copy of the input board,
 as input copper of that net, holds it in place for the run, and routes the
@@ -251,10 +253,13 @@ def centerline(guide: Guide) -> List[_Vertex]:
     return verts
 
 
-def chamfer(verts: List[_Vertex], size: float) -> List[_Vertex]:
+def chamfer(verts: List[_Vertex], size: float, corner_changes: bool = False
+            ) -> List[_Vertex]:
     """Replace each corner that turns by more than CHAMFER_TURN_DEG (and is no
     layer change) with two corners `size` mm from it, at most 0.45 of either
-    leg. Offsetting a chamfered centreline gives each net a parallel chamfer."""
+    leg. Offsetting a chamfered centreline gives each net a parallel chamfer.
+    A layer change on a corner raises GuideGeometryError unless
+    `corner_changes`; it then stays a corner, with the via on it."""
     out = [verts[0]]
     for i in range(1, len(verts) - 1):
         a, v, b = verts[i - 1].p, verts[i], verts[i + 1].p
@@ -263,7 +268,7 @@ def chamfer(verts: List[_Vertex], size: float) -> List[_Vertex]:
         if turn > 179.0:
             raise GuideGeometryError(
                 f"the guide turns back on itself at ({v.p[0]:g}, {v.p[1]:g})")
-        if v.junction and turn > 1.0:
+        if v.junction and turn > 1.0 and not corner_changes:
             raise GuideGeometryError(
                 f"the layer change at ({v.p[0]:g}, {v.p[1]:g}) sits on a corner; "
                 f"put it on a straight piece of the guide")
@@ -461,6 +466,19 @@ def layer_changes(guide: Guide) -> List[Point]:
     return [v.p for v in centerline(guide) if v.junction]
 
 
+def _on_straight_piece(guide: Guide) -> List[bool]:
+    """For each layer change of the guide: whether it sits on a straight
+    piece, where it can move along the guide (a single-net guide may change
+    layer on a corner)."""
+    verts = centerline(guide)
+    out = []
+    for i, v in enumerate(verts):
+        if v.junction:
+            d1, d2 = _unit(verts[i - 1].p, v.p), _unit(v.p, verts[i + 1].p)
+            out.append(d1[0] * d2[0] + d1[1] * d2[1] >= math.cos(math.radians(1.0)))
+    return out
+
+
 def guide_copper(guide: Guide, rules: Dict[str, NetRule],
                  shifts: Optional[Dict[int, float]] = None) -> Dict[str, NetCopper]:
     """The copper of every net of `guide`, before any clearance check, with
@@ -470,7 +488,8 @@ def guide_copper(guide: Guide, rules: Dict[str, NetRule],
     pitch = guide.pitch
     offs, voffs = lateral_offsets(rl, pitch)
     taper, straight = fanout_length(rl, pitch), fanout_straight(rl, pitch)
-    verts = chamfer(_slide(centerline(guide), shifts or {}), chamfer_size(rl, pitch))
+    verts = chamfer(_slide(centerline(guide), shifts or {}), chamfer_size(rl, pitch),
+                    corner_changes=len(rl) == 1)
     reach = max(abs(o) for o in offs) * 1.5
     _check_fanout_room(verts, taper + straight, reach)
     _check_folds(verts, max(abs(o) for o in offs), chamfer_size(rl, pitch))
@@ -716,9 +735,11 @@ def _slide_layer_changes(g: Guide, g_rules, nets, check: _Clearance, ids, clrs):
     shifts, copper = {}, guide_copper(g, g_rules)
     best = clashes(copper)
     steps = int(round(SLIDE_MAX / SLIDE_STEP))
-    for k in range(len(layer_changes(g))):
+    for k, straight in enumerate(_on_straight_piece(g)):
         if best == (0, 0):
             break
+        if not straight:
+            continue
         found = None
         room = {1: True, -1: True}
         for i in range(1, steps + 1):
@@ -748,7 +769,7 @@ def _savable_nets(g: Guide, g_rules, copper, nets, check: _Clearance, ids, clrs)
     SLIDE_MAX plus the fan-out, the bundle's half width and a via size of a
     layer change. The parts of a track farther away are checked on their
     own."""
-    pts = layer_changes(g)
+    pts = [p for p, straight in zip(layer_changes(g), _on_straight_piece(g)) if straight]
     if not pts:
         return []
     rl = [g_rules[n] for n in g.nets]
