@@ -1,3 +1,16 @@
+a60d9211130fc69783e71d489d0d60d8b5cf9695 2026-12-01 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Gate record for the FrozenDroid fork release v0.24.2+verdigris.3 (a CLI build for
+Verdigris), a hand audit of the range 46910733..a60d9211: two commits.
+45477014 merges only the summaries of the run whose board shipped, and
+a60d9211 lays plane repairs at the net's class via and width under
+--escalation off.
+(A) Flags and results data: neither commit adds a CLI flag or a results-data
+  key. Their changes (summary merge, net_rescue escapes, plane cleanup widths,
+  via-to-pad bridges, cap-move re-weld) run inside batch_route, which the GUI
+  calls too, so a GUI route gets them.
+(B) GATES: tests/gui_parity was not run for this release; the wx gates open
+  windows on the desktop of the machine that runs them.
+
 f0e896a747bd0fb50bfbc9dbb56233b858c3be70 2026-11-30 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
 Gate record for the FrozenDroid fork release v0.24.2+verdigris.2 (a CLI build for
 Verdigris), a hand audit of the range 8a079a21..f0e896a7: one commit that
