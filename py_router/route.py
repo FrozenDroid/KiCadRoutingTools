@@ -1880,6 +1880,75 @@ def _merge_staged_oracle_copper(orc, results_data, pcb_data,
           f"matched this run's own copper)")
 
 
+def _late_centre_ends(pcb_data, output_file, return_results, results_data,
+                      write_model, input_signature, scope_names, config):
+    """--centre-ends: carry the run's track ends on to the centre of the pad or
+    via they end on (pcb_modification.centre_track_ends), on the board the run
+    ships -- the written file on the CLI, the write model on the GUI. Last of
+    the end-of-run passes that lay copper, because the in-run cleanups and the
+    strict collapse remove copper inside a pad as redundant. The run's copper
+    is told from the input's by VALUE (input_signature). Returns connectors
+    added."""
+    import copy as _copy
+    from collections import Counter
+    from improvement_gate import copper_item_key
+    from pcb_modification import centre_track_ends
+    try:
+        if return_results:
+            rd = results_data if results_data is not None else {}
+            if write_model is None:
+                return 0
+            segs_by_net, vias_by_net = write_model(rd)
+            board = _copy.copy(pcb_data)
+            board.segments = [s for _l in segs_by_net.values() for s in _l]
+            board.vias = [v for _l in vias_by_net.values() for v in _l]
+        elif output_file and os.path.isfile(output_file):
+            from kicad_parser import parse_kicad_pcb as _pk
+            board = _pk(output_file)
+            if getattr(pcb_data, '_net_keepouts', None):
+                board._net_keepouts = list(pcb_data._net_keepouts)
+        else:
+            return 0
+        name_of = {nid: n.name for nid, n in board.nets.items()}
+        left = {n: Counter(c) for n, c in (input_signature or {}).items()}
+        owned = set()
+        for s in board.segments:
+            c = left.get(name_of.get(s.net_id))
+            k = copper_item_key(s)
+            if c and c[k] > 0:
+                c[k] -= 1
+            else:
+                owned.add(id(s))
+        scope = {nid for nid, nm in name_of.items() if nm in set(scope_names)}
+        conns = centre_track_ends(board, scope, owned, config)
+        if not conns:
+            return 0
+        if return_results:
+            rd.setdefault('results', []).append(
+                {'new_segments': conns, 'new_vias': [], 'cleanup': 'centre_ends'})
+            pcb_data.segments.extend(conns)
+            bump_copper_epoch(pcb_data)
+        else:
+            from kicad_parser import board_uses_name_nets
+            from kicad_writer import generate_segment_sexpr
+            with open(output_file, 'r', encoding='utf-8') as _f:
+                _c = _f.read()
+            v10 = board_uses_name_nets(_c)
+            sexprs = [generate_segment_sexpr(
+                (s.start_x, s.start_y), (s.end_x, s.end_y), s.width, s.layer,
+                s.net_id, name_of.get(s.net_id) if v10 else None) for s in conns]
+            lp = _c.rfind(')')
+            _c = _c[:lp] + '\n'.join(sexprs) + '\n' + _c[lp:]
+            with open(output_file, 'w', encoding='utf-8') as _f:
+                _f.write(_c)
+        print(f"  Centre ends (--centre-ends): {len(conns)} connector(s) to pad "
+              f"and via centres")
+        return len(conns)
+    except Exception as _e:                                     # noqa: BLE001
+        print(f"  (--centre-ends skipped: {type(_e).__name__}: {_e})")
+        return 0
+
+
 def _late_soft_joint_bridge984(pcb_data, output_file, return_results,
                                results_data, write_model, scope_names, config):
     """Bridge the soft joints copper laid AFTER the run's cleanup left (#984).
@@ -2816,6 +2885,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 quick: int = 0,
                 rip_preexisting: Optional[bool] = None,
                 add_teardrops: bool = False,
+                # --centre-ends: the run's track ends reach the centre of the
+                # pad or via they end on (_late_centre_ends).
+                centre_ends: bool = False,
                 collect_stats: bool = False,
                 cancel_check=None,
                 progress_callback=None,
@@ -9835,6 +9907,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             {pcb_data.nets[_n].name for _n in sweep_scope_ids
              if _n in pcb_data.nets},
             keep_input_copper)
+        if centre_ends:
+            _late_centre_ends(
+                pcb_data, output_file, return_results, locals().get('results_data'),
+                _gui_write_model, _input_sig1069,
+                {pcb_data.nets[_n].name for _n in sweep_scope_ids
+                 if _n in pcb_data.nets},
+                config)
         # #1843: after every pass that lays or joins copper, the run's
         # tracks split where they leave a tightened rule area (inert without).
         _late_area_edge_split1843(
@@ -12166,6 +12245,10 @@ For differential pair routing, use route_diff.py:
                         help="Skip actual routing, only do swaps and write debug info")
     parser.add_argument("--debug-memory", action="store_true",
                         help="Print memory usage statistics at key points during routing")
+    parser.add_argument("--centre-ends", action="store_true",
+                        help="End each track this run lays on a pad or via at "
+                             "its centre: a connector runs on from the end, as "
+                             "far toward the centre as clearance allows.")
     parser.add_argument("--add-teardrops", action="store_true",
                         help="Add teardrop settings to all pads and vias in output file")
     parser.add_argument("--write-fill", action="store_true",
@@ -12795,6 +12878,7 @@ For differential pair routing, use route_diff.py:
                 schematic_dir=args.schematic_dir,
                 layer_costs=args.layer_costs,
                 add_teardrops=args.add_teardrops,
+                centre_ends=args.centre_ends,
                 collect_stats=args.stats,
                 fix_drc_settings=not args.no_fix_drc_settings)
 

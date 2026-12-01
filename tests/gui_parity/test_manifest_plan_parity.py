@@ -822,6 +822,8 @@ ROUTE_CLI_ONLY = {
                      "converter refuses",
     '--capabilities': "prints the capability document and exits; routes "
                       "nothing",
+    '--centre-ends': "opt-in CLI knob with no GUI control yet; the GUI routes "
+                     "with it off",
     # Files and bookkeeping: the GUI routes the LIVE board and keeps its
     # results in memory, so there is no file for these to name.
     '--output': "the output FILE path (it feeds chain pruning); the GUI "
