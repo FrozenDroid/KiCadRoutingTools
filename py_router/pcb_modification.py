@@ -645,6 +645,33 @@ class NarrowPieces:
                 and all(self.near_pad(x, y) for x, y in xy))
 
 
+def narrow_beyond_pad_entry(pcb_data: PCBData, net_id: int, segments, config) -> bool:
+    """Under --escalation off, whether new ``segments`` of ``net_id`` make copper
+    below the net's width that is no pad entry (NarrowPieces), counted with the
+    board's own."""
+    from fab_tiers import may_narrow
+    from routing_defaults import PAD_ENTRY_NECK_MM
+    if may_narrow():
+        return False
+    narrow = defaultdict(list)   # (layer, net width) -> segments below it
+    for s in segments:
+        try:
+            w = float(config.get_net_track_width(net_id, s.layer))
+        except Exception:                                  # noqa: BLE001
+            continue   # a config without per-net widths
+        if s.width < w - 1e-9:
+            narrow[(s.layer, w)].append(s)
+    for (layer, w), segs in narrow.items():
+        pieces = NarrowPieces(pcb_data.pads_by_net, net_id, layer, w, pcb_data.segments)
+        for s in segs:
+            pieces.add(s.start_x, s.start_y, s.end_x, s.end_y)
+        for s in segs:
+            r = pieces.find(s.start_x, s.start_y)
+            if r in pieces.far or pieces.length.get(r, 0.0) > PAD_ENTRY_NECK_MM + 1e-9:
+                return True
+    return False
+
+
 def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
                       clearance: float = None) -> int:
     """Bridge same-net SOFT JOINTS with a TINY coincident segment (#soft-joint).
@@ -841,7 +868,7 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
         """The width to lay a bridge at, or None for no bridge. ``fits(width)``
         is the caller's own gate for the copper."""
         net_w = _net_width(nid, layer) if _exact else None
-        if net_w is None or net_w <= _vp_tw + 1e-9 or w >= net_w - 1e-9:
+        if net_w is None or w >= net_w - 1e-9:
             return w if fits(w) else None
 
         if try_full and clears(nid, x1, y1, x2, y2, layer, net_w):
@@ -962,9 +989,9 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
                 tx, ty = p.global_x, p.global_y
                 w0 = min(_vp_tw, p.size_x, p.size_y, 2 * vr)
                 _nw = _net_width(vp_net, vp_layer) if _exact else None
-                if _nw is not None and _nw > _vp_tw + 1e-9:
+                if _nw is not None:
                     # narrowed to the pad or via, it stops just inside the pad
-                    w0 = min(_nw, p.size_x, p.size_y, 2 * vr)
+                    w0 = min(max(_nw, _vp_tw), p.size_x, p.size_y, 2 * vr)
                     if w0 < _nw - 1e-9:
                         tx, ty = _pad_entry_point(vx, vy, p, w0)
                 w2 = _bridge_width(
@@ -1688,6 +1715,23 @@ class PlaneCleanupDelta(NamedTuple):
         return not (self.connectors or self.segments_to_remove or self.vias_to_remove)
 
 
+def class_track_widths(pcb) -> Dict[int, float]:
+    """Each net's class track width by net id, the Default class's included,
+    from the project beside ``pcb``'s board; empty without one."""
+    path = getattr(pcb, 'source_path', '') or ''
+    if not os.path.isfile(path):
+        return {}
+    from list_nets import read_design_rules, resolve_net_class
+    rules = read_design_rules(path)
+    classes = rules.get('classes') or {}
+    out = {}
+    for nid, net in pcb.nets.items():
+        w = (classes.get(resolve_net_class(net.name, rules)) or {}).get('track_width')
+        if isinstance(w, (int, float)) and w > 0:
+            out[nid] = float(w)
+    return out
+
+
 def compute_plane_copper_cleanup(pcb, plane_net_names, clearance: float,
                                  grid_step: float, board_edge_clearance: float,
                                  progress_callback=None) -> "PlaneCleanupDelta":
@@ -1724,6 +1768,11 @@ def compute_plane_copper_cleanup(pcb, plane_net_names, clearance: float,
     plane_results: list = []
     _cfg = SimpleNamespace(clearance=clearance, grid_step=grid_step,
                            board_edge_clearance=board_edge_clearance)
+    from fab_tiers import may_narrow
+    if not may_narrow():
+        # under off, a bridge below its net class's width is a pad entry only
+        _class_w = class_track_widths(pcb)
+        _cfg.get_net_track_width = lambda nid, layer: _class_w[nid]
     _outcome = run_post_route_cleanup(
         plane_results, pcb, scope, _cfg,
         label='Plane ', phantom=False, via_nudge=False, neck=False,
