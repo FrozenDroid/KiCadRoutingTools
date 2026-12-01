@@ -1154,7 +1154,14 @@ normal routing, smoothing and chamfers included. Supported by `route.py` only.
 
 Each net's guide copper is checked against the board before it is laid: another net's
 copper, pad or drill within clearance, a keep-out, or the board edge leaves that net's
-guide out (`blocked`, with the place), and the net routes normally. The laid copper is held
+guide out (`blocked`, with the place), and the net routes normally. Copper at exactly the
+minimum spacing passes, as in KiCad's DRC. With `--same-net-pad-clearance` (or its project
+record) above 0, a guide via also keeps that distance from the net's own SMD pads and paste
+openings, as routed vias do. When a guide's copper clashes near a layer change, each layer
+change first moves along its straight piece, in 0.025 mm steps up to 1 mm either way, to the
+spot where the fewest of the guide's nets clash, then the fewest of their tracks and vias,
+the nearest one on a tie. The guide keeps these moves only when more of its nets can then be
+laid. Each net's row reports the moves. The laid copper is held
 in place for the run: no pass moves it to another layer, rips it or re-bends it. After the
 route, guide copper the route leaves unused at an end is cut back to where the route meets
 it, together with route copper that led only to the part cut away. Where the route meets a

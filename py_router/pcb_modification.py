@@ -1600,7 +1600,7 @@ def snap_stub_gaps(results, pcb_data: PCBData, scope_net_ids, config,
 
 
 def _connector_clear(x1, y1, x2, y2, width, layer, net_id, pcb_data, clearance,
-                     net_clearances=None, area=None):
+                     net_clearances=None, area=None, tol=0.0):
     """True if a candidate connector segment keeps `clearance` from all OTHER
     nets' copper (segments on its layer, vias on any layer, pads on its layer)
     and the higher NPTH-to-track floor from copper-less drill holes.
@@ -1609,7 +1609,9 @@ def _connector_clear(x1, y1, x2, y2, width, layer, net_id, pcb_data, clearance,
     is given each foreign object is cleared at the pairwise max(clearance, its
     class), so an added connector never grazes a wider (impedance) neighbour.
     `area` (#1843, `config.area_clearance`) holds a pair a rule area binds to
-    the area's value."""
+    the area's value. `tol` (mm) is how far short of the clearance a gap may
+    fall and still pass: a caller that must accept copper at exactly the
+    minimum, as KiCad's DRC does, passes 1 nm for float error."""
     from geometry_utils import segment_to_segment_distance, point_to_segment_distance
     from check_drc import segment_to_pad_copper_distance
     from single_ended_routing import _seg_foreign_hole_dist
@@ -1633,7 +1635,7 @@ def _connector_clear(x1, y1, x2, y2, width, layer, net_id, pcb_data, clearance,
     # removing the violation in 99.96% of the geometries where it fires.
     npth_clr = max(clearance, NPTH_TO_TRACK_CLEARANCE)
     if _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2) \
-            < npth_clr + half - 1e-4:
+            < npth_clr + half - max(1e-4, tol):
         return False
     for s in pcb_data.segments:
         if s.net_id == net_id or s.layer != layer:
@@ -1642,7 +1644,7 @@ def _connector_clear(x1, y1, x2, y2, width, layer, net_id, pcb_data, clearance,
             s.start_x, s.start_y, s.end_x, s.end_y, s.width / 2, layer)
         if segment_to_segment_distance(x1, y1, x2, y2,
                                        s.start_x, s.start_y, s.end_x, s.end_y) \
-                < _req(s.net_id, _row) + half + s.width / 2:
+                < _req(s.net_id, _row) + half + s.width / 2 - tol:
             return False
     for v in pcb_data.vias:
         if v.net_id == net_id:
@@ -1650,7 +1652,7 @@ def _connector_clear(x1, y1, x2, y2, width, layer, net_id, pcb_data, clearance,
         _row = -1 if area is None else area.item_index(
             v.x, v.y, v.x, v.y, getattr(v, 'size', 0.0) / 2, layer)
         if point_to_segment_distance(v.x, v.y, x1, y1, x2, y2) \
-                < _req(v.net_id, _row) + half + getattr(v, 'size', 0.0) / 2:
+                < _req(v.net_id, _row) + half + getattr(v, 'size', 0.0) / 2 - tol:
             return False
     for nid, pads in pcb_data.pads_by_net.items():
         if nid == net_id:
@@ -1670,7 +1672,7 @@ def _connector_clear(x1, y1, x2, y2, width, layer, net_id, pcb_data, clearance,
             from design_rules import override_clearance, board_min_clearance_cached
             _row = -1 if area is None else area.pad_index(pad, layer)
             if d < override_clearance(_req(nid, _row), board_min_clearance_cached(pcb_data),
-                                      pad) + half:
+                                      pad) + half - tol:
                 return False
     # Other-net copper pours (planes): a connector must not enter or graze them.
     zones = getattr(pcb_data, 'zones', None)
@@ -1684,7 +1686,7 @@ def _connector_clear(x1, y1, x2, y2, width, layer, net_id, pcb_data, clearance,
                 t = i / n
                 px, py = x1 + t * (x2 - x1), y1 + t * (y2 - y1)
                 if point_in_polygon(px, py, z.polygon) or \
-                        point_to_polygon_edge_distance(px, py, z.polygon) < _req(z.net_id) + half:
+                        point_to_polygon_edge_distance(px, py, z.polygon) < _req(z.net_id) + half - tol:
                     return False
     # #1760: nor a keep-out the route kept out of (rule area, net-filtered).
     from check_drc import copper_keepout_gate

@@ -11264,13 +11264,19 @@ def _stage_guide_plan(args, pcb_data, net_names, net_clearances,
     run_nets = {n for n in net_names
                 if not any(fnmatch.fnmatchcase(n, pat) for pat in power)}
     skip = set(filter(None, (args.guide_plan_skip or '').split(',')))
+    # #581: guide vias keep off the net's own SMD pads. The flag, else the
+    # project's record; 0 or below turns it off
+    snpc = args.same_net_pad_clearance
+    if snpc is None:
+        from protected_nets import read_snpc_for_pcb_data
+        snpc = read_snpc_for_pcb_data(pcb_data, args.input_file)
     lay = lay_guides(
         guides, pcb_data, run_nets=run_nets, routing_layers=list(args.layers),
         rule_of=rule_of, net_clearances=clearances,
         edge_clearance=effective_board_edge_clearance(
             args.input_file, args.board_edge_clearance or 0.0),
         hole_to_hole=args.hole_to_hole_clearance or 0.0, skip_nets=skip,
-        net_keepouts=keepouts)
+        net_keepouts=keepouts, same_net_pad_clearance=max(0.0, snpc or 0.0))
     for r in lay.rows:
         if r['status'] == 'not_routed' and r['net'] in net_names:
             r['detail'] = "a --power-nets net routes without a guide"

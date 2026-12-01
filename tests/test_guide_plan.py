@@ -255,6 +255,104 @@ def test_net_outside_the_run_is_not_laid():
     assert lay.rows[0]["status"] == "not_routed"
 
 
+def _wall_lay(tmp, plans, extra="", snpc=0.0):
+    """lay_guides on _wall_board at 0.15 mm track and clearance and a 0.6 mm
+    via; `plans` are guides as the plan file has them."""
+    board = os.path.join(tmp, "b.kicad_pcb")
+    _wall_board(board, extra=extra)
+    pcb = parse_kicad_pcb(board)
+    guides = parse_guide_plan({"guides": [dict(name=str(i), **g) for i, g in enumerate(plans)]})
+    rule = NetRule(width=0.15, clearance=0.15, via_size=0.6, via_drill=0.3)
+    return lay_guides(guides, pcb, run_nets={"A", "B"}, routing_layers=["F.Cu", "B.Cu"],
+                      rule_of=lambda n: rule, edge_clearance=0.5, hole_to_hole=0.25,
+                      same_net_pad_clearance=snpc)
+
+
+def _b_track(x1, y1, x2, y2, layer="F.Cu"):
+    return (f' (segment (start {x1} {y1}) (end {x2} {y2}) (width 0.15) (layer "{layer}") '
+            f'(net 2) (uuid "00000000-0000-0000-0000-00000000b{int(x1 * 100):03d}"))\n')
+
+
+@pytest.mark.parametrize("x, status", [(8.35, "laid"), (8.349, "blocked")])
+def test_guide_at_exactly_the_minimum_spacing_is_laid(x, status):
+    # B's track at x = 8.05 and A's guide 0.30 mm away, centre to centre:
+    # 0.075 + 0.15 + 0.075, which KiCad's DRC accepts; 1 um closer it is not
+    with tempfile.TemporaryDirectory() as tmp:
+        lay = _wall_lay(tmp, [{"nets": ["A"], "stretches": [
+            {"layer": "F.Cu", "points": [[x, 3.5], [x, 8.5]]}]}],
+            extra=_b_track(8.05, 3.0, 8.05, 9.0))
+    assert lay.rows[0]["status"] == status, lay.rows
+
+
+# A's guide comes up from y = 6 on B.Cu and changes to F.Cu at (5, 2.3),
+# inside A's own 1 x 1 mm SMD pad at (5, 2)
+_VIA_IN_PAD = {"nets": ["A"], "stretches": [{"layer": "B.Cu", "points": [[5, 6], [5, 2.3]]},
+                                            {"layer": "F.Cu", "points": [[5, 1.0]]}]}
+
+
+def test_guide_via_keeps_the_same_net_pad_clearance():
+    with tempfile.TemporaryDirectory() as tmp:
+        lay = _wall_lay(tmp, [_VIA_IN_PAD], snpc=0.001)
+    (row,) = lay.rows
+    assert row["status"] == "laid", row
+    ((x, y),) = lay.copper["A"].vias
+    assert x == pytest.approx(5.0) and y == pytest.approx(2.825)   # pad edge 2.5 + 0.3 + 0.001
+    assert "the layer change at (5, 2.3) moved 0.525 mm" in row["detail"]
+    # the move stays in the report when the grade after the route rewrites it
+    graded = check_followed(SimpleNamespace(nets={}), LayResult(
+        [dict(row, status="dropped", detail="routed without it")], {}, {}))
+    assert graded[0]["detail"] == "routed without it; " + row["moved"]
+
+
+def test_guide_via_in_its_own_pad_stays_without_a_same_net_pad_clearance():
+    with tempfile.TemporaryDirectory() as tmp:
+        lay = _wall_lay(tmp, [_VIA_IN_PAD])
+    assert lay.rows[0]["status"] == "laid" and "moved" not in lay.rows[0]["detail"]
+    assert lay.copper["A"].vias == [(5.0, 2.3)]
+
+
+def test_guide_via_with_no_room_to_leave_its_own_pad_is_blocked():
+    # the straight piece ends 0.4 mm from the layer change on both sides
+    with tempfile.TemporaryDirectory() as tmp:
+        lay = _wall_lay(tmp, [{"nets": ["A"], "stretches": [
+            {"layer": "B.Cu", "points": [[5, 2.6], [5, 2.2]]},
+            {"layer": "F.Cu", "points": [[5, 1.8]]}]}], snpc=0.001)
+    (row,) = lay.rows
+    assert row["status"] == "blocked" and "pad PA1.1 of its own net" in row["detail"], row
+    assert "moved" not in row["detail"]
+
+
+def test_layer_change_moves_along_its_straight_piece_off_a_foreign_track():
+    # B's B.Cu track ends at (10, 6.3), 0.3 mm below the guide: the via at
+    # (10, 6) would sit on it; 0.45 mm on, its pad clears the track's end
+    with tempfile.TemporaryDirectory() as tmp:
+        lay = _wall_lay(tmp, [{"nets": ["A"], "stretches": [
+            {"layer": "F.Cu", "points": [[6, 6], [10, 6]]},
+            {"layer": "B.Cu", "points": [[13, 6]]}]}],
+            extra=_b_track(10.0, 6.3, 10.0, 9.0, layer="B.Cu"))
+    (row,) = lay.rows
+    assert row["status"] == "laid", row
+    assert lay.copper["A"].vias == [pytest.approx((10.45, 6.0))]
+    assert "moved 0.45 mm along the guide to (10.450, 6.000)" in row["detail"]
+
+
+def test_layer_change_stays_when_the_guide_also_clashes_far_from_it(monkeypatch):
+    # as above, and B's F.Cu track also crosses the guide at x = 5, 5 mm
+    # before the layer change: no move can lay the guide, so none is tried
+    import guide_plan
+
+    def no_slide(*a, **k):
+        raise AssertionError("the slide ran")
+    monkeypatch.setattr(guide_plan, "_slide_layer_changes", no_slide)
+    with tempfile.TemporaryDirectory() as tmp:
+        lay = _wall_lay(tmp, [{"nets": ["A"], "stretches": [
+            {"layer": "F.Cu", "points": [[3, 6], [10, 6]]},
+            {"layer": "B.Cu", "points": [[13, 6]]}]}],
+            extra=_b_track(10.0, 6.3, 10.0, 9.0, layer="B.Cu") + _b_track(5.0, 5.0, 5.0, 7.0))
+    (row,) = lay.rows
+    assert row["status"] == "blocked" and "moved" not in row["detail"], row
+
+
 # --- after the route ---------------------------------------------------------
 
 def test_unused_guide_end_is_cut_back():
@@ -455,6 +553,28 @@ def test_guide_along_the_nets_own_track_leaves_that_track_as_it_was():
         with open(out) as fh:
             assert track in fh.read()                   # the input track, byte for byte
         assert _connected(out, ["A"])
+
+
+@pytest.mark.integration
+def test_route_keeps_guide_vias_off_the_nets_own_pads():
+    # --same-net-pad-clearance reaches the guide: its via leaves A's pad
+    with tempfile.TemporaryDirectory() as tmp:
+        board, out, js = (os.path.join(tmp, f) for f in ("b.kicad_pcb", "out.kicad_pcb",
+                                                         "out.json"))
+        _wall_board(board)
+        plan = os.path.join(tmp, "plan.json")
+        with open(plan, "w") as fh:
+            json.dump({"guides": [dict(name="in-pad", **_VIA_IN_PAD)]}, fh)
+        r = subprocess.run([sys.executable, "py_router/route.py", board, out, "--nets", "A",
+                            "--track-width", "0.15", "--clearance", "0.15", "--via-size", "0.6",
+                            "--via-drill", "0.3", "--layers", "F.Cu", "B.Cu",
+                            "--board-edge-clearance", "0.5", "--same-net-pad-clearance",
+                            "0.001", "--guide-plan", plan, "--json-out", js],
+                           cwd=ROOT, capture_output=True, text=True, timeout=900)
+        assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+        with open(js) as fh:
+            (row,) = json.load(fh)["guide_plan"]["nets"]
+        assert "the layer change at (5, 2.3) moved 0.525 mm" in row["detail"], row
 
 
 def _connected(board, nets):
