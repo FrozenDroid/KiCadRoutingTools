@@ -1140,8 +1140,10 @@ normal routing, smoothing and chamfers included. Supported by `route.py` only.
 - The nets are listed from left to right as seen walking the guide from its first point
   to its last on the board viewed from the top.
 - A layer change must sit on a straight piece of the guide, with room for the fan-out on
-  both sides. A guide whose centreline cannot carry its nets (a layer change on a corner,
-  a piece too short for its corners, a reversal) is reported `invalid`.
+  both sides. A guide of one net may also change layer at a corner: its via then sits on
+  the corner, as a hand-routed via often does, and that layer change does not move. A guide
+  whose centreline cannot carry its nets (a layer change on a corner of a guide with two
+  nets or more, a piece too short for its corners, a reversal) is reported `invalid`.
 - To bring an inner-layer bundle to pads on an outer layer, end it with a short stretch on
   the outer layer: the vias then stand in a row at the junction.
 - A `pitch` below the smallest legal pitch makes the guide `invalid`. At the minimum, two
@@ -1154,7 +1156,14 @@ normal routing, smoothing and chamfers included. Supported by `route.py` only.
 
 Each net's guide copper is checked against the board before it is laid: another net's
 copper, pad or drill within clearance, a keep-out, or the board edge leaves that net's
-guide out (`blocked`, with the place), and the net routes normally. The laid copper is held
+guide out (`blocked`, with the place), and the net routes normally. Copper at exactly the
+minimum spacing passes, as in KiCad's DRC. With `--same-net-pad-clearance` (or its project
+record) above 0, a guide via also keeps that distance from the net's own SMD pads and paste
+openings, as routed vias do. When a guide's copper clashes near a layer change, each layer
+change first moves along its straight piece, in 0.025 mm steps up to 1 mm either way, to the
+spot where the fewest of the guide's nets clash, then the fewest of their tracks and vias,
+the nearest one on a tie. The guide keeps these moves only when more of its nets can then be
+laid. Each net's row reports the moves. The laid copper is held
 in place for the run: no pass moves it to another layer, rips it or re-bends it. After the
 route, guide copper the route leaves unused at an end is cut back to where the route meets
 it, together with route copper that led only to the part cut away. Where the route meets a

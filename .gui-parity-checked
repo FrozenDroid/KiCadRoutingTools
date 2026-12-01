@@ -1,3 +1,15 @@
+e7a8001a2c24a24baca6af4c462c136810ac9844 2026-12-01 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Gate record for the FrozenDroid fork release v0.24.2+verdigris.4 (a CLI build for
+Verdigris), a hand audit of the range ddf21ecc..e7a8001a: two commits.
+41604c39 lays guide copper at exactly the minimum spacing and keeps guide
+vias off their own net's pads, and e7a8001a lets a single-net guide change
+layer at a corner.
+(A) Flags and results data: neither commit adds a CLI flag or a results-data
+  key. Their changes run in guide_plan.lay_guides, which the GUI's guide plan
+  calls too, so a GUI route gets them.
+(B) GATES: tests/gui_parity was not run for this release; the wx gates open
+  windows on the desktop of the machine that runs them.
+
 a60d9211130fc69783e71d489d0d60d8b5cf9695 2026-12-01 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
 Gate record for the FrozenDroid fork release v0.24.2+verdigris.3 (a CLI build for
 Verdigris), a hand audit of the range 46910733..a60d9211: two commits.

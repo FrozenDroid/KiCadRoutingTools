@@ -28,7 +28,9 @@ the guide invalid. A corner that
 turns by more than 45 degrees gets a chamfer on every net. At a layer change
 the vias stand in a row across the guide at via pitch, and the tracks fan out
 to them at 45 degrees or less. A layer change must sit on a straight piece of
-the guide, with room for the fan-out on both sides.
+the guide, with room for the fan-out on both sides. A guide of one net may
+also change layer at a corner: its via then sits on the corner, and that layer
+change does not move.
 
 route.py writes each net's guide copper into a staged copy of the input board,
 as input copper of that net, holds it in place for the run, and routes the
@@ -36,8 +38,15 @@ staged copy. The router then connects each net's pads to its guide copper by
 normal routing. When a net's guide copper would come within clearance of
 another net's copper, a pad, a drill, a keep-out or the board edge, that net's
 guide is not laid: the net routes normally and the report gives the place of
-the clash. After the route, guide copper the route leaves unused at an end is
-cut back (trim_loose_ends) and each net is graded (check_followed).
+the clash. Copper at exactly the minimum spacing is laid. A guide via also
+keeps --same-net-pad-clearance from the net's own SMD pads, as routed vias do.
+When the copper clashes near a layer change, the layer change first moves
+along its straight piece, up to 1 mm either way, to the spot where the fewest
+of the guide's nets and of their tracks and vias clash, the nearest one on a
+tie. The guide keeps these moves only when more of its nets can then be laid,
+and the report gives them. After the route, guide copper the route leaves unused
+at an end is cut back (trim_loose_ends) and each net is graded
+(check_followed).
 """
 
 import json
@@ -54,6 +63,14 @@ PITCH_MARGIN = 0.001
 # A corner that turns by more than this many degrees is chamfered.
 CHAMFER_TURN_DEG = 46.0
 _EPS = 1e-6
+# How far short of a clearance a gap of guide copper may fall and still pass:
+# one KiCad internal unit (1 nm). Copper at exactly the minimum, which
+# KiCad's DRC accepts (it allows 500 nm), then passes despite float error.
+CLEARANCE_TOL = 1e-6
+# A layer change whose vias or fan-out would clash moves along its straight
+# piece in steps of SLIDE_STEP mm, at most SLIDE_MAX mm either way.
+SLIDE_STEP = 0.025
+SLIDE_MAX = 1.0
 
 
 class GuidePlanError(ValueError):
@@ -236,10 +253,13 @@ def centerline(guide: Guide) -> List[_Vertex]:
     return verts
 
 
-def chamfer(verts: List[_Vertex], size: float) -> List[_Vertex]:
+def chamfer(verts: List[_Vertex], size: float, corner_changes: bool = False
+            ) -> List[_Vertex]:
     """Replace each corner that turns by more than CHAMFER_TURN_DEG (and is no
     layer change) with two corners `size` mm from it, at most 0.45 of either
-    leg. Offsetting a chamfered centreline gives each net a parallel chamfer."""
+    leg. Offsetting a chamfered centreline gives each net a parallel chamfer.
+    A layer change on a corner raises GuideGeometryError unless
+    `corner_changes`; it then stays a corner, with the via on it."""
     out = [verts[0]]
     for i in range(1, len(verts) - 1):
         a, v, b = verts[i - 1].p, verts[i], verts[i + 1].p
@@ -248,7 +268,7 @@ def chamfer(verts: List[_Vertex], size: float) -> List[_Vertex]:
         if turn > 179.0:
             raise GuideGeometryError(
                 f"the guide turns back on itself at ({v.p[0]:g}, {v.p[1]:g})")
-        if v.junction and turn > 1.0:
+        if v.junction and turn > 1.0 and not corner_changes:
             raise GuideGeometryError(
                 f"the layer change at ({v.p[0]:g}, {v.p[1]:g}) sits on a corner; "
                 f"put it on a straight piece of the guide")
@@ -385,7 +405,7 @@ def _check_fanout_room(verts: List[_Vertex], taper: float, reach: float) -> None
             need = taper + (0.0 if j in (0, len(verts) - 1) else reach) + 0.05
             if verts[j].junction:
                 need += taper
-            if seg < need:
+            if seg < need - _EPS:
                 raise GuideGeometryError(
                     f"the layer change at ({v.p[0]:g}, {v.p[1]:g}) needs "
                     f"{need:.2f} mm of straight run on each side for the via "
@@ -422,14 +442,54 @@ def _check_folds(verts: List[_Vertex], reach: float, cut: float) -> None:
                     f"to {2 * cut + 2 * reach + 0.1:.2f} mm or more")
 
 
-def guide_copper(guide: Guide, rules: Dict[str, NetRule]) -> Dict[str, NetCopper]:
-    """The copper of every net of `guide`, before any clearance check.
+def _slide(verts: List[_Vertex], shifts: Dict[int, float]) -> List[_Vertex]:
+    """The centreline with its k-th layer change (counted from the guide's
+    first point, from 0) moved shifts[k] mm along the guide's direction
+    there."""
+    if not shifts:
+        return verts
+    out, k = [], 0
+    for i, v in enumerate(verts):
+        if v.junction:
+            s = shifts.get(k, 0.0)
+            k += 1
+            if s:
+                d = _unit(verts[i - 1].p, verts[i + 1].p)
+                v = _Vertex((v.p[0] + s * d[0], v.p[1] + s * d[1]), v.layer_in,
+                            junction=True, src=v.p)
+        out.append(v)
+    return out
+
+
+def layer_changes(guide: Guide) -> List[Point]:
+    """The guide's layer-change points, in order from its first point."""
+    return [v.p for v in centerline(guide) if v.junction]
+
+
+def _on_straight_piece(guide: Guide) -> List[bool]:
+    """For each layer change of the guide: whether it sits on a straight
+    piece, where it can move along the guide (a single-net guide may change
+    layer on a corner)."""
+    verts = centerline(guide)
+    out = []
+    for i, v in enumerate(verts):
+        if v.junction:
+            d1, d2 = _unit(verts[i - 1].p, v.p), _unit(v.p, verts[i + 1].p)
+            out.append(d1[0] * d2[0] + d1[1] * d2[1] >= math.cos(math.radians(1.0)))
+    return out
+
+
+def guide_copper(guide: Guide, rules: Dict[str, NetRule],
+                 shifts: Optional[Dict[int, float]] = None) -> Dict[str, NetCopper]:
+    """The copper of every net of `guide`, before any clearance check, with
+    each layer change moved along the guide as `shifts` gives (_slide).
     Raises GuideGeometryError when the centreline cannot carry the nets."""
     rl = [rules[n] for n in guide.nets]
     pitch = guide.pitch
     offs, voffs = lateral_offsets(rl, pitch)
     taper, straight = fanout_length(rl, pitch), fanout_straight(rl, pitch)
-    verts = chamfer(centerline(guide), chamfer_size(rl, pitch))
+    verts = chamfer(_slide(centerline(guide), shifts or {}), chamfer_size(rl, pitch),
+                    corner_changes=len(rl) == 1)
     reach = max(abs(o) for o in offs) * 1.5
     _check_fanout_room(verts, taper + straight, reach)
     _check_folds(verts, max(abs(o) for o in offs), chamfer_size(rl, pitch))
@@ -539,9 +599,237 @@ class LayResult:
     rules: Dict[str, NetRule]
 
 
+class _Clearance:
+    """The checks guide copper must pass before it is laid, against `view`
+    (the board plus the guide copper laid so far). A gap may fall short of
+    its clearance by CLEARANCE_TOL. Each check returns None when the piece is
+    clear, else (x1, y1, x2, y2, layers, what), `what` None when the nearest
+    foreign item is the thing to report."""
+
+    def __init__(self, view, *, copper_layers, rings, outer, keepout_gate,
+                 net_clearances, edge_clearance, hole_to_hole, same_net_pad_clearance):
+        self.view = view
+        self.copper_layers = copper_layers
+        self.rings, self.outer = rings, outer
+        self.keepout_gate = keepout_gate
+        self.net_clearances = net_clearances
+        self.edge_clearance = edge_clearance
+        self.hole_to_hole = hole_to_hole
+        self.snpc = same_net_pad_clearance or 0.0
+        self._own = {}
+
+    def segment(self, x1, y1, x2, y2, layer, nid, r: NetRule, clr):
+        from pcb_modification import _connector_clear
+        from kicad_parser import Segment
+        if not _connector_clear(x1, y1, x2, y2, r.width, layer, nid, self.view,
+                                clr, self.net_clearances, tol=CLEARANCE_TOL):
+            return (x1, y1, x2, y2, [layer], None)
+        if _edge_distance(x1, y1, x2, y2, self.rings) \
+                < self.edge_clearance + r.width / 2 - CLEARANCE_TOL \
+                or not _inside_board(x1, y1, self.outer):
+            return (x1, y1, x2, y2, [layer], 'the board edge')
+        if self.keepout_gate is not None:
+            why = self.keepout_gate(segments=[Segment(
+                start_x=x1, start_y=y1, end_x=x2, end_y=y2, width=r.width,
+                layer=layer, net_id=nid)])
+            if why:
+                return (x1, y1, x2, y2, [layer], f"a keep-out ({why})")
+        return None
+
+    def via(self, x, y, nid, r: NetRule, clr):
+        from pcb_modification import _connector_clear
+        from kicad_parser import Via
+        cl = self.copper_layers
+        for layer in cl:
+            if not _connector_clear(x, y, x, y, r.via_size, layer, nid, self.view,
+                                    clr, self.net_clearances, tol=CLEARANCE_TOL):
+                return (x, y, x, y, cl, None)
+        if _edge_distance(x, y, x, y, self.rings) \
+                < self.edge_clearance + r.via_size / 2 - CLEARANCE_TOL:
+            return (x, y, x, y, cl, 'the board edge')
+        hole = _drill_too_close(self.view, x, y, r.via_drill, self.hole_to_hole)
+        if hole:
+            return (x, y, x, y, cl, hole)
+        own = self._own_pad(x, y, nid, r)
+        if own:
+            return (x, y, x, y, cl, own)
+        if self.keepout_gate is not None:
+            why = self.keepout_gate(vias=[Via(x=x, y=y, size=r.via_size, drill=r.via_drill,
+                                              layers=[cl[0], cl[-1]], net_id=nid)])
+            if why:
+                return (x, y, x, y, cl, f"a keep-out ({why})")
+        return None
+
+    def _own_pad(self, x, y, nid, r: NetRule) -> Optional[str]:
+        """With a same-net pad clearance above 0 (route.py
+        --same-net-pad-clearance, #581), a via keeps that distance from the
+        net's own SMD pads and solder paste openings. Through-hole pads are
+        exempt."""
+        if self.snpc <= 0:
+            return None
+        from check_drc import segment_to_pad_copper_distance
+        if nid not in self._own:
+            pads = [p for p in self.view.pads_by_net.get(nid, [])
+                    if not getattr(p, 'drill', 0)
+                    and getattr(p, 'pad_type', '') != 'np_thru_hole']
+            try:
+                from obstacle_map import paste_keepout_apertures
+                apertures = paste_keepout_apertures(self.view, nid)
+            except ImportError:
+                apertures = []
+            self._own[nid] = (pads, apertures)
+        pads, apertures = self._own[nid]
+        need = r.via_size / 2 + self.snpc - CLEARANCE_TOL
+        for p in pads:
+            if segment_to_pad_copper_distance(x, y, x, y, p) < need:
+                return (f"pad {p.component_ref}.{p.pad_number} of its own net "
+                        f"(vias stay {self.snpc:g} mm off the net's SMD pads)")
+        from paste_apertures import aperture_distance
+        for ap in apertures:
+            if aperture_distance(x, y, ap) < need:
+                return (f"the solder paste opening {ap.label()} of its own net "
+                        f"(vias stay {self.snpc:g} mm off it)")
+        return None
+
+    def net(self, nc: NetCopper, nid, r: NetRule, clr):
+        """The first clash of a net's guide copper, else None."""
+        for (x1, y1, x2, y2, layer) in nc.segments:
+            c = self.segment(x1, y1, x2, y2, layer, nid, r, clr)
+            if c:
+                return c
+        for (x, y) in nc.vias:
+            c = self.via(x, y, nid, r, clr)
+            if c:
+                return c
+        return None
+
+
+def _slide_layer_changes(g: Guide, g_rules, nets, check: _Clearance, ids, clrs):
+    """Move each layer change of `g` along its straight piece, by up to
+    SLIDE_MAX mm either way, to the spot where the fewest of `nets` clash,
+    then the fewest of their tracks and vias, the nearest one on a tie; one
+    layer change at a time, in order.
+    Returns ({layer change index: mm}, the copper there). Called only when the
+    guide's copper as planned clashes."""
+    memo = {}
+
+    def clashes(copper):
+        """(nets that clash, tracks and vias that clash)."""
+        failing = pieces = 0
+        for net in nets:
+            nc, r, n = copper[net], g_rules[net], 0
+            for sg in nc.segments:
+                key = (net, 's', sg)
+                if key not in memo:
+                    memo[key] = check.segment(*sg, ids[net], r, clrs[net]) is not None
+                n += memo[key]
+            for p in nc.vias:
+                key = (net, 'v', p)
+                if key not in memo:
+                    memo[key] = check.via(p[0], p[1], ids[net], r, clrs[net]) is not None
+                n += memo[key]
+            failing += n > 0
+            pieces += n
+        return failing, pieces
+
+    shifts, copper = {}, guide_copper(g, g_rules)
+    best = clashes(copper)
+    steps = int(round(SLIDE_MAX / SLIDE_STEP))
+    for k, straight in enumerate(_on_straight_piece(g)):
+        if best == (0, 0):
+            break
+        if not straight:
+            continue
+        found = None
+        room = {1: True, -1: True}
+        for i in range(1, steps + 1):
+            for sign in (1, -1):
+                if not room[sign]:
+                    continue
+                trial = dict(shifts)
+                trial[k] = round(sign * i * SLIDE_STEP, 6)
+                try:
+                    c = guide_copper(g, g_rules, trial)
+                except (ValueError, ArithmeticError):
+                    room[sign] = False      # past the room of the straight piece
+                    continue
+                n = clashes(c)
+                if n < (found[0] if found else best):
+                    found = (n, trial, c)
+            if (found and found[0] == (0, 0)) or not any(room.values()):
+                break
+        if found:
+            best, shifts, copper = found
+    return shifts, copper
+
+
+def _savable_nets(g: Guide, g_rules, copper, nets, check: _Clearance, ids, clrs):
+    """The nets of `nets` whose guide copper clashes, but only near a layer
+    change, where a move of SLIDE_MAX mm can take the clash away: within
+    SLIDE_MAX plus the fan-out, the bundle's half width and a via size of a
+    layer change. The parts of a track farther away are checked on their
+    own."""
+    pts = [p for p, straight in zip(layer_changes(g), _on_straight_piece(g)) if straight]
+    if not pts:
+        return []
+    rl = [g_rules[n] for n in g.nets]
+    offs, _v = lateral_offsets(rl, g.pitch)
+    reach = (SLIDE_MAX + fanout_length(rl, g.pitch) + fanout_straight(rl, g.pitch)
+             + max(abs(o) for o in offs) + max(r.via_size for r in rl))
+    out = []
+    for net in nets:
+        nc, r, near, clash = copper[net], g_rules[net], True, False
+        for sg in nc.segments:
+            if not check.segment(*sg, ids[net], r, clrs[net]):
+                continue
+            clash = True
+            if any(check.segment(*piece, sg[4], ids[net], r, clrs[net])
+                   for piece in _outside(sg[:4], pts, reach)):
+                near = False
+                break
+        for p in nc.vias if near else ():
+            if check.via(p[0], p[1], ids[net], r, clrs[net]):
+                clash = True
+                near = any(math.dist(p, q) <= reach for q in pts)
+                if not near:
+                    break
+        if clash and near:
+            out.append(net)
+    return out
+
+
+def _outside(seg, pts, reach) -> List[Tuple[float, float, float, float]]:
+    """The parts of the segment (x1, y1, x2, y2) farther than `reach` from
+    every point of `pts`."""
+    x1, y1, x2, y2 = seg
+    dx, dy = x2 - x1, y2 - y1
+    L2 = dx * dx + dy * dy
+    if L2 < _EPS * _EPS:
+        return [] if any(math.dist((x1, y1), q) <= reach for q in pts) else [seg]
+    cut = []
+    for qx, qy in pts:
+        # t where |(x1, y1) + t (dx, dy) - q| = reach
+        b = ((x1 - qx) * dx + (y1 - qy) * dy) / L2
+        c = ((x1 - qx) ** 2 + (y1 - qy) ** 2 - reach * reach) / L2
+        disc = b * b - c
+        if disc > 0:
+            r = math.sqrt(disc)
+            cut.append((max(0.0, -b - r), min(1.0, -b + r)))
+    keep, t = [], 0.0
+    for a, z in sorted(i for i in cut if i[0] < i[1]):
+        if a > t:
+            keep.append((t, a))
+        t = max(t, z)
+    if t < 1.0:
+        keep.append((t, 1.0))
+    return [(x1 + a * dx, y1 + a * dy, x1 + z * dx, y1 + z * dy)
+            for a, z in keep if (z - a) * math.sqrt(L2) > _EPS]
+
+
 def lay_guides(guides: List[Guide], pcb_data, *, run_nets, routing_layers,
                rule_of, net_clearances=None, edge_clearance=0.0,
-               hole_to_hole=0.0, skip_nets=(), net_keepouts=None) -> LayResult:
+               hole_to_hole=0.0, skip_nets=(), net_keepouts=None,
+               same_net_pad_clearance=0.0) -> LayResult:
     """Decide which nets' guide copper can be laid, in plan order.
 
     `rule_of(net_name)` gives a net's NetRule. A net is laid only when every
@@ -549,20 +837,31 @@ def lay_guides(guides: List[Guide], pcb_data, *, run_nets, routing_layers,
     on the board and to the guide copper laid before it, keeps the board-edge
     clearance, stays out of every rule area or net-filtered keep-out
     (`net_keepouts`, net_keepouts.derive_area_keepouts' shape) that forbids
-    it, and its vias keep `hole_to_hole` from every drill."""
-    from pcb_modification import _connector_clear
-    from kicad_parser import Segment, Via
+    it, and its vias keep `hole_to_hole` from every drill and, when
+    `same_net_pad_clearance` is above 0, that much from the net's own SMD pads
+    and paste openings. A gap may fall short of its clearance by
+    CLEARANCE_TOL. When the copper as planned clashes near a layer change,
+    each layer change of the guide moves along its straight piece, at most
+    SLIDE_MAX mm, to the spot where the fewest of the guide's nets clash, then
+    the fewest of their tracks and vias, the nearest one on a tie
+    (_slide_layer_changes). The guide keeps these moves only when more of its
+    nets can then be laid. Each net's row reports the moves."""
     from check_drc import copper_keepout_gate
+    from kicad_parser import Segment, Via
 
     name_to_id = {n.name: nid for nid, n in pcb_data.nets.items()}
     net_names = {nid: n.name for nid, n in pcb_data.nets.items()}
     copper_layers = list(getattr(pcb_data.board_info, 'copper_layers', None) or routing_layers)
     outer, rings = _edge_contours(pcb_data)
     view = _BoardView(pcb_data)
-    keepout_gate = copper_keepout_gate(view, net_keepouts)
+    net_clearances = net_clearances or {}
+    check = _Clearance(view, copper_layers=copper_layers, rings=rings, outer=outer,
+                       keepout_gate=copper_keepout_gate(view, net_keepouts),
+                       net_clearances=net_clearances, edge_clearance=edge_clearance,
+                       hole_to_hole=hole_to_hole,
+                       same_net_pad_clearance=same_net_pad_clearance)
     guide_owner = {}
     rows, laid, rules = [], {}, {}
-    net_clearances = net_clearances or {}
 
     for g in guides:
         def row(net, status, detail, **kw):
@@ -585,8 +884,32 @@ def lay_guides(guides: List[Guide], pcb_data, *, run_nets, routing_layers,
             for n in g.nets:
                 row(n, 'invalid', str(e))
             continue
+        ids = {n: name_to_id[n] for n in g.nets}
+        clrs = {n: net_clearances.get(ids[n], g_rules[n].clearance) for n in g.nets}
+        todo = [n for n in g.nets if n not in skip_nets and n in run_nets]
+        moved = ''
+
+        def passing(cu):
+            return sum(not check.net(cu[n], ids[n], g_rules[n], clrs[n]) for n in todo)
+
+        savable = _savable_nets(g, g_rules, copper, todo, check, ids, clrs)
+        if savable:
+            shifts, slid = _slide_layer_changes(g, g_rules, savable, check, ids, clrs)
+            if passing(slid) <= passing(copper):
+                shifts = {}         # no net more is laid: the plan's places stay
+            else:
+                copper = slid
+            pts = layer_changes(g)
+            moved = '; '.join(
+                f"the layer change at ({pts[k][0]:g}, {pts[k][1]:g}) moved "
+                f"{abs(s):g} mm along the guide to "
+                f"({pts[k][0] + s * d[0]:.3f}, {pts[k][1] + s * d[1]:.3f})"
+                for k, s in sorted(shifts.items())
+                for d in [_change_direction(g, k)])
+        extra = {'moved': moved} if moved else {}
+        tail = f"; {moved}" if moved else ''
         for net in g.nets:
-            nid = name_to_id[net]
+            nid = ids[net]
             if net in skip_nets:
                 row(net, 'dropped', "the run with this guide left the net "
                     "open, so this run routes it without the guide")
@@ -595,59 +918,15 @@ def lay_guides(guides: List[Guide], pcb_data, *, run_nets, routing_layers,
                 row(net, 'not_routed', "the net is not in this run's --nets")
                 continue
             r, nc = g_rules[net], copper[net]
-            clr = net_clearances.get(nid, r.clearance)
-            clash = None
-            for (x1, y1, x2, y2, layer) in nc.segments:
-                if not _connector_clear(x1, y1, x2, y2, r.width, layer, nid, view,
-                                        clr, net_clearances):
-                    clash = (x1, y1, x2, y2, [layer], None)
-                elif _edge_distance(x1, y1, x2, y2, rings) < edge_clearance + r.width / 2 \
-                        or not _inside_board(x1, y1, outer):
-                    clash = (x1, y1, x2, y2, [layer], 'the board edge')
-                if clash:
-                    break
-            if not clash:
-                for (x, y) in nc.vias:
-                    for layer in copper_layers:
-                        if not _connector_clear(x, y, x, y, r.via_size, layer, nid, view,
-                                                clr, net_clearances):
-                            clash = (x, y, x, y, copper_layers, None)
-                            break
-                    if clash:
-                        break
-                    if _edge_distance(x, y, x, y, rings) < edge_clearance + r.via_size / 2:
-                        clash = (x, y, x, y, copper_layers, 'the board edge')
-                        break
-                    hole = _drill_too_close(view, x, y, r.via_drill, hole_to_hole)
-                    if hole:
-                        clash = (x, y, x, y, copper_layers, hole)
-                        break
-            if not clash and keepout_gate is not None:
-                segs = [Segment(start_x=x1, start_y=y1, end_x=x2, end_y=y2, width=r.width,
-                                layer=layer, net_id=nid)
-                        for (x1, y1, x2, y2, layer) in nc.segments]
-                vias = [Via(x=x, y=y, size=r.via_size, drill=r.via_drill,
-                            layers=[copper_layers[0], copper_layers[-1]], net_id=nid)
-                        for (x, y) in nc.vias]
-                for s in segs:
-                    why = keepout_gate(segments=[s])
-                    if why:
-                        clash = (s.start_x, s.start_y, s.end_x, s.end_y, [s.layer],
-                                 f"a keep-out ({why})")
-                        break
-                for v in vias if not clash else ():
-                    why = keepout_gate(vias=[v])
-                    if why:
-                        clash = (v.x, v.y, v.x, v.y, copper_layers, f"a keep-out ({why})")
-                        break
+            clash = check.net(nc, nid, r, clrs[net])
             if clash:
                 x1, y1, x2, y2, layers, what = clash
                 if what is None:
                     what = _nearest_foreign(view, nid, x1, y1, x2, y2, layers,
                                             net_names, guide_owner) or 'a hole or keep-out'
                 row(net, 'blocked', f"the guide copper would come within clearance "
-                    f"of {what}; the net routes without its guide",
-                    at=[round((x1 + x2) / 2, 3), round((y1 + y2) / 2, 3)])
+                    f"of {what}; the net routes without its guide" + tail,
+                    at=[round((x1 + x2) / 2, 3), round((y1 + y2) / 2, 3)], **extra)
                 continue
             for (x1, y1, x2, y2, layer) in nc.segments:
                 s = Segment(start_x=x1, start_y=y1, end_x=x2, end_y=y2,
@@ -661,22 +940,30 @@ def lay_guides(guides: List[Guide], pcb_data, *, run_nets, routing_layers,
                 guide_owner[id(v)] = g.name
             laid[net] = nc
             rules[net] = r
-            row(net, 'laid', f"{len(nc.segments)} segment(s), {len(nc.vias)} via(s)")
+            row(net, 'laid', f"{len(nc.segments)} segment(s), {len(nc.vias)} via(s)"
+                + tail, **extra)
     return LayResult(rows, laid, rules)
+
+
+def _change_direction(g: Guide, k: int) -> Point:
+    """The guide's direction at its k-th layer change."""
+    verts = centerline(g)
+    i = [j for j, v in enumerate(verts) if v.junction][k]
+    return _unit(verts[i - 1].p, verts[i + 1].p)
 
 
 def _drill_too_close(view, x, y, drill, h2h) -> Optional[str]:
     if h2h <= 0:
         return None
     for v in view.vias:
-        if math.hypot(v.x - x, v.y - y) < drill / 2 + (v.drill or 0) / 2 + h2h:
+        if math.hypot(v.x - x, v.y - y) < drill / 2 + (v.drill or 0) / 2 + h2h - CLEARANCE_TOL:
             return f"the drill of a via at ({v.x:g}, {v.y:g})"
     for fp in view.footprints.values():
         for p in fp.pads:
             if p.drill and p.drill > 0:
                 hx = p.hole_x if getattr(p, 'hole_x', None) is not None else p.global_x
                 hy = p.hole_y if getattr(p, 'hole_y', None) is not None else p.global_y
-                if math.hypot(hx - x, hy - y) < drill / 2 + p.drill / 2 + h2h:
+                if math.hypot(hx - x, hy - y) < drill / 2 + p.drill / 2 + h2h - CLEARANCE_TOL:
                     return f"the drill of pad {p.component_ref}.{p.pad_number}"
     return None
 
@@ -903,6 +1190,10 @@ def check_followed(pcb, lay: LayResult, trimmed=None,
                 r['detail'] = (f"{len(nc.segments)} guide segment(s), "
                                f"{len(nc.vias)} via(s) in use")
         rows.append(r)
+    for r in rows:      # a moved layer change stays in the report
+        m = r.get('moved')
+        if m and m not in r['detail']:
+            r['detail'] += f"; {m}"
     return rows
 
 
