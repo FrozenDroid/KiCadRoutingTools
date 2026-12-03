@@ -80,6 +80,11 @@ def fragility_cache_key(net_id) -> tuple:
     return ('frag', net_id)
 
 
+def is_fragility_key(key) -> bool:
+    """Is `key` a `fragility_cache_key`?"""
+    return isinstance(key, tuple) and len(key) == 2 and key[0] == 'frag'
+
+
 def without_own_fragility(cache, net_ids):
     """`cache` without the fragility rows of `net_ids`' own pours -- the
     same dict when there are none, so the merge memo keeps its key."""

@@ -412,9 +412,11 @@ area-removal mode, else KiCad's default, 10 mm^2). The barriers land in
 cells, and the band of half a track plus the larger of the pair clearance and
 the zone's own clearance round them, as a layer proximity cost of
 `KICAD_POUR_BARRIER_COST` mm-equivalent per cell (default 0.5; the run's
-`track_proximity_cache` carries the same rows into every per-net prepare). A
-route therefore goes round such an island when the detour is cheaper, and
-crosses it when nothing else connects its net, where a wall used to fail the
+`track_proximity_cache` carries the same rows into every per-net prepare, where
+`pour_guard.barrier_rows_over_fragility` adds the cell's plane-fragility cost
+to them, so a barrier cell always costs more than the same cell of an unguarded
+pour). A route therefore goes round such an island when the detour costs less
+than the crossing, and crosses it otherwise, where a wall used to fail the
 net. Copper placed off those maps follows the same order (#1783): the pad taps'
 via search tries the sites clear of the islands first
 (`pour_guard.barrier_via_site_filter`, a preference), and a tap whose via or

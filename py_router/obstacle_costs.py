@@ -554,8 +554,14 @@ def merge_track_proximity_costs(obstacles: GridObstacleMap,
         # rows on a board whose rip-up holds dozens of ripped corridors, and
         # the memo below misses whenever one ghost is added or dropped, which
         # is nearly every prepare there.
+        # The pour barrier rows (#1260) go in with the fragility of their
+        # cells added, or the maximum hides them near every pour edge.
+        from pour_guard import BARRIER_CACHE_KEY, barrier_rows_over_fragility
+        barrier = per_net_costs.get(BARRIER_CACHE_KEY)
+        stacked = barrier_rows_over_fragility(per_net_costs)
         for arr in arrays_to_merge:
-            obstacles.set_layer_proximity_batch(arr)
+            obstacles.set_layer_proximity_batch(
+                stacked if arr is barrier else arr)
         return
 
     # SUM mode composes the rows itself, so it stacks them.

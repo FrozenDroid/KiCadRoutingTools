@@ -2,8 +2,8 @@
 """A run that cuts an out-of-scope pour apart says so (#1260).
 
 The pour guard (test_1260_pour_guard.py) prices a pour island no routed net
-has a terminal inside, and a route crosses it where nothing else connects
-its net. An island that DOES hold one stays free to cross, since ordinary
+has a terminal inside, and a route crosses it where the detour costs more
+than the crossing. An island that DOES hold one stays free to cross, since ordinary
 routing over a full-board pour depends on it. Either way a routed net can
 cut the island apart. Before this audit the run reported plain SUCCESS when
 that happened.
@@ -19,8 +19,9 @@ JSON_SUMMARY_MIN.
 Rows:
   * route.py end to end on that board: the cut is reported, and
     check_connected agrees that ZONE_NET is open. The board without SIG has
-    no routed terminal in the island, so the guard prices it; SIG2 has no
-    other way, crosses it, and that cut is reported too;
+    no routed terminal in the island, so the guard prices it. Its pour
+    reaches the board's top and bottom edges, so SIG2 has no way round; it
+    crosses, and that cut is reported too;
   * audit_pour_cuts in process, before and after copper chosen directly: a
     track across the pour reports ZONE_NET 0 -> 1+ open pads (both states
     read through one board object, so a shared fill cache would hide it), a
@@ -68,7 +69,10 @@ def write_crosscut(path, with_j1=True):
     corners = [(0, 0), (40, 0), (40, 30), (0, 30)]
     for i in range(4):
         parts.append(_edge(*corners[i], *corners[(i + 1) % 4]))
-    parts.append(_zone('ZONE_NET', [(14, 1), (26, 1), (26, 29), (14, 29)]))
+    # Without J1 the pour runs edge to edge: the 1 mm strips above and below
+    # it are a way round, which the guard's cost can make SIG2 take.
+    y0, y1 = (1, 29) if with_j1 else (0, 30)
+    parts.append(_zone('ZONE_NET', [(14, y0), (26, y0), (26, y1), (14, y1)]))
     parts.append(')\n')
     with open(path, 'w', encoding='utf-8', newline='\n') as fh:
         fh.write(''.join(parts))

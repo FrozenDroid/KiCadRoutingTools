@@ -12,8 +12,8 @@ left ZONE_NET open. Nothing in the run repairs ZONE_NET -- it is outside
 
 The pour guard (py_router/pour_guard.py) prices such a pour island when no
 routed net has a terminal inside it: every cell of the island and of its
-clearance band costs extra, so SIG goes round the island when a detour is
-cheaper and crosses it only when nothing else connects it. Two controls keep
+clearance band costs extra, so SIG goes round the island when the detour
+costs less than the crossing, and crosses it otherwise. Two controls keep
 ordinary routing over pours as it was: a pour that does not span the route,
 and a pour that holds one of SIG's own pads (a track leaving a pad inside a
 pour opens a slot from a hole to the edge, which divides nothing).
@@ -34,6 +34,9 @@ image has no KiCad). Rows:
     area) / no anchor, an in-scope zone net, and no net filter at all;
   * the cost stamp: the island's layer only, blocking nothing, out to the
     zone's own clearance when it is wider than the pair clearance;
+  * the prepare's merge adds the barrier cost to the plane-fragility cost
+    of the same cell, so a barrier edge cell costs more than with the guard
+    off, and KICAD_POUR_BARRIER_COST=0 gives the guard-off costs;
   * the pad taps, which place on maps of their own: the #535 off-pad escape
     via of the #189 via-in-pad unblock moves to a site clear of a barrier
     when there is one, and with the via search's site preference off, the
@@ -337,6 +340,71 @@ def test_stamp(tmp):
           obs2.get_layer_proximity_cost(near[0], near[1], 0) == 0)
 
 
+def test_stacked_on_fragility(tmp):
+    """The per-net prepare's merge, at the default per-cell maximum."""
+    import env_knobs
+    from obstacle_costs import merge_track_proximity_costs
+    from obstacle_map import build_base_obstacle_map
+    from plane_fragility import register_plane_fragility
+    from pour_guard import barrier_cell_cost, register_barrier_costs
+    from routing_config import GridCoord, GridRouteConfig
+    pcb = _parsed(tmp, 'full')
+    sig = _ids(pcb)['SIG']
+    poly = [(14, 1), (26, 1), (26, 29), (14, 29)]
+    coord = GridCoord(0.1)
+
+    def prepared(barriers):
+        cfg = GridRouteConfig(track_width=0.2, clearance=0.2, via_size=0.6,
+                              via_drill=0.3, grid_step=0.1,
+                              layers=['F.Cu', 'B.Cu'])
+        cfg.pour_barriers = barriers
+        cache = {}
+        register_plane_fragility(pcb, cfg, cache, dynamic=False)
+        register_barrier_costs(pcb, cfg, cache)
+        obs = build_base_obstacle_map(pcb, cfg, [sig])
+        obs.clear_layer_proximity()
+        merge_track_proximity_costs(obs, cache, config=cfg)
+        return cfg, obs
+
+    barrier = [{'net': 'ZONE_NET', 'layer': 'F.Cu', 'polygons': [poly],
+                'clearance': 0.5}]
+    cfg, on = prepared(barrier)
+    _, off = prepared([])
+    cost = barrier_cell_cost(cfg)
+    edge = coord.to_grid(14.1, 15.0)
+    deep = coord.to_grid(20.0, 15.0)
+    f_edge = off.get_layer_proximity_cost(edge[0], edge[1], 0)
+    check("fragility alone at the island's edge is at least the barrier cost",
+          f_edge >= cost > 0, f"{f_edge} vs {cost}")
+    check("a barrier edge cell costs the barrier cost on top of fragility",
+          on.get_layer_proximity_cost(edge[0], edge[1], 0) == f_edge + cost,
+          f"{on.get_layer_proximity_cost(edge[0], edge[1], 0)} vs "
+          f"{f_edge} + {cost}")
+    check("deep in the island, where fragility is 0, it costs the barrier "
+          "cost", off.get_layer_proximity_cost(deep[0], deep[1], 0) == 0
+          and on.get_layer_proximity_cost(deep[0], deep[1], 0) == cost)
+
+    saved = os.environ.get('KICAD_POUR_BARRIER_COST')
+    os.environ['KICAD_POUR_BARRIER_COST'] = '0'
+    env_knobs.refresh()
+    try:
+        _, zero = prepared(barrier)
+    finally:
+        if saved is None:
+            os.environ.pop('KICAD_POUR_BARRIER_COST', None)
+        else:
+            os.environ['KICAD_POUR_BARRIER_COST'] = saved
+        env_knobs.refresh()
+    g0 = coord.to_grid(12.0, 0.0)
+    g1 = coord.to_grid(28.0, 30.0)
+    diff = [(gx, gy, li) for li in (0, 1)
+            for gx in range(g0[0], g1[0] + 1) for gy in range(g0[1], g1[1] + 1)
+            if zero.get_layer_proximity_cost(gx, gy, li)
+            != off.get_layer_proximity_cost(gx, gy, li)]
+    check("KICAD_POUR_BARRIER_COST=0 gives the guard-off costs over the island "
+          "and its band", not diff, str(diff[:5]))
+
+
 def test_tap(tmp):
     import contextlib
     import io
@@ -545,6 +613,8 @@ def main():
             test_classification(tmp)
             print("in process: cost stamp")
             test_stamp(tmp)
+            print("in process: the barrier cost on top of plane fragility")
+            test_stacked_on_fragility(tmp)
             print("in process: pad taps")
             test_tap(tmp)
             print("in process: barrier keep-out geometry")

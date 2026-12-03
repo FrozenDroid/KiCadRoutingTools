@@ -30,10 +30,11 @@ them), or one, and is at least the minimum island area (the cut loses the
 far side; KiCad's default floor, 10 mm^2, or the zone's own in area mode).
 A barrier is a cost, not a wall: `build_base_obstacle_map` and the run's
 track_proximity_cache price every cell of the island and of its clearance
-band (`KICAD_POUR_BARRIER_COST` mm-equivalent per cell, default 0.5), so a
-route goes round the island when the detour is cheaper and crosses it when
-nothing else connects its net. A wall failed every net that had no other
-way, which is common when a caller routes a few nets of a poured board.
+band (`KICAD_POUR_BARRIER_COST` mm-equivalent per cell, default 0.5), added
+to the plane-fragility cost of the same cell (`barrier_rows_over_fragility`).
+A route goes round the island when the detour costs less than the crossing,
+and crosses it otherwise. A wall failed every net that had no other way,
+which is common when a caller routes a few nets of a poured board.
 
 Copper laid off the priced search follows the same order. The pad taps'
 via search tries the sites clear of every barrier first
@@ -74,6 +75,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections import OrderedDict
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
@@ -408,8 +410,9 @@ def install_pour_barriers(config, pcb_data, routed_ids, net_names,
                   f"outside this run's nets, and no routed net has a pad "
                   f"inside {r['blocked_islands']} of its island(s) "
                   f"({r['blocked_mm2']} mm^2) -- priced at "
-                  f"{env_knobs.POUR_BARRIER_COST:g} mm per cell, so a track "
-                  f"crosses them only where no detour is cheaper "
+                  f"{env_knobs.POUR_BARRIER_COST:g} mm per cell on top of the "
+                  f"plane-fragility cost, so a track crosses them where the "
+                  f"detour costs more "
                   f"(KICAD_POUR_GUARD=0 reverts)")
         left = []
         if r['crossable_islands']:
@@ -450,6 +453,88 @@ def register_barrier_costs(pcb_data, config, track_proximity_cache) -> int:
     else:
         track_proximity_cache.pop(BARRIER_CACHE_KEY, None)
     return len(rows)
+
+
+#: (id(barrier rows), id(fragility rows)) -> (barrier rows, fragility rows,
+#: barrier row indices, fragility costs). The entry holds both arrays, so
+#: neither id can be reused while the entry is live.
+_FRAGILITY_ON_BARRIER = OrderedDict()
+_FRAGILITY_ON_BARRIER_MAX = 64
+_PACK_OFF = 1 << 23      # grid coordinates are well inside +/-2^23
+
+
+def _pack_cells(rows):
+    return ((rows[:, 0].astype(np.int64) << 48)
+            | ((rows[:, 1].astype(np.int64) + _PACK_OFF) << 24)
+            | (rows[:, 2].astype(np.int64) + _PACK_OFF))
+
+
+def _fragility_on_barrier(barrier, frag):
+    """(indices into `barrier`, cost) of the `frag` rows on a barrier cell.
+
+    Memoised per pair of arrays: the dynamic fragility field replaces a pour
+    net's array only when a commit changes that pour, and every per-net
+    prepare asks again."""
+    key = (id(barrier), id(frag))
+    hit = _FRAGILITY_ON_BARRIER.get(key)
+    if hit is not None and hit[0] is barrier and hit[1] is frag:
+        _FRAGILITY_ON_BARRIER.move_to_end(key)
+        return hit[2], hit[3]
+    near = (np.isin(frag[:, 0], np.unique(barrier[:, 0]))
+            & (frag[:, 1] >= barrier[:, 1].min())
+            & (frag[:, 1] <= barrier[:, 1].max())
+            & (frag[:, 2] >= barrier[:, 2].min())
+            & (frag[:, 2] <= barrier[:, 2].max()))
+    idx = np.empty(0, dtype=np.int64)
+    cost = np.empty(0, dtype=np.int64)
+    if near.any():
+        bkeys = _pack_cells(barrier)
+        order = np.argsort(bkeys, kind='stable')
+        sorted_keys = bkeys[order]
+        fkeys = _pack_cells(frag[near])
+        pos = np.minimum(np.searchsorted(sorted_keys, fkeys),
+                         len(sorted_keys) - 1)
+        on = sorted_keys[pos] == fkeys
+        idx = order[pos[on]]
+        cost = frag[near][on, 3].astype(np.int64)
+    _FRAGILITY_ON_BARRIER[key] = (barrier, frag, idx, cost)
+    while len(_FRAGILITY_ON_BARRIER) > _FRAGILITY_ON_BARRIER_MAX:
+        _FRAGILITY_ON_BARRIER.popitem(last=False)
+    return idx, cost
+
+
+def barrier_rows_over_fragility(sources):
+    """The barrier rows of `sources` (track_proximity_cache entries) with the
+    largest plane-fragility cost among `sources` on each row's cell added to
+    its cost; None when `sources` holds no barrier row.
+
+    The map keeps the largest cost a cell is given. Fragility is about 2 mm
+    per cell at a pour's edge and falls to 0 at 2 mm depth. Under that
+    maximum, the barrier cost alone changed nothing within about 1.5 mm of
+    an edge: a route across a narrow barrier island, or along an island's
+    edge, paid what it pays with the guard off. Added to the fragility, a
+    cell of a barrier island always costs more than the same cell of an
+    unguarded pour. Only the per-cell maximum merge needs this: a summing
+    merge adds the two already."""
+    barrier = sources.get(BARRIER_CACHE_KEY)
+    if barrier is None or not len(barrier):
+        return None
+    from plane_fragility import is_fragility_key
+    extra = None
+    for key, rows in sources.items():
+        if not is_fragility_key(key) or rows is None or not len(rows):
+            continue
+        idx, cost = _fragility_on_barrier(barrier, rows)
+        if len(idx):
+            if extra is None:
+                extra = np.zeros(len(barrier), dtype=np.int64)
+            np.maximum.at(extra, idx, cost)
+    if extra is None:
+        return barrier
+    out = barrier.copy()
+    out[:, 3] = np.minimum(out[:, 3].astype(np.int64) + extra,
+                           np.iinfo(np.int32).max).astype(np.int32)
+    return out
 
 
 def _barrier_keepouts(config, pcb_data):
