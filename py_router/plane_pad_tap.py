@@ -1489,20 +1489,16 @@ def try_tap_pad(
         def zone_filter(x, y):
             return all(ok(x, y) for ok in _site_oks)
 
-    # Soft preferences (never exclude -- find_via_position's contract): the
-    # sites outside the pour islands this run would only cut (#1260), which
-    # are priced, not walled, and #517 arm 2's sites outside vacated ripped
-    # corridors.
-    _prefs = [barrier_via_site_filter(config, pcb_data, via_size)]
-    if corridor_ghosts is not None:
+    # find_via_position ranks only two groups, so sites clear of the pour
+    # barriers (#1260) take the preference when the run has any; else sites
+    # outside the ripped corridors (#517).
+    site_pref = barrier_via_site_filter(config, pcb_data, via_size)
+    if site_pref is None and corridor_ghosts is not None:
         _gx_ids = ghost_exclude_ids
-        _prefs.append(lambda x, y: corridor_ghosts.via_site_clear(
-            x, y, via_size, exclude_net_ids=_gx_ids))
-    _prefs = [f for f in _prefs if f is not None]
-    site_pref = None
-    if _prefs:
+
         def site_pref(x, y):
-            return all(ok(x, y) for ok in _prefs)
+            return corridor_ghosts.via_site_clear(x, y, via_size,
+                                                  exclude_net_ids=_gx_ids)
 
     failed_positions: Set[Tuple[int, int]] = set()
     via_pos = find_via_position(

@@ -421,10 +421,10 @@ via search tries the sites clear of the islands first
 trace enters one (`pour_guard.barrier_entered`; the part of a trace lying on
 its own pad's copper is not measured, since the fill already clears the pad
 there) is kept only when no rung finds a clear tap, which covers the #189
-via-in-pad unblock and its #535 off-pad escape. The passes that only improve or
-rescue copper still refuse copper that enters an island: the smoothing
-shortcuts, the neck widening, the interleaved-row plan and the net rescue's
-#666 bare-ball escape. Islands that hold a routed terminal stay free to cross,
+via-in-pad unblock and its #535 off-pad escape, and the dogbone of the net
+rescue's #666 bare-ball escape. The smoothing shortcuts, the neck widening,
+the interleaved-row plan and the bare-ball escape's fanout rung still refuse
+copper that enters an island. Islands that hold a routed terminal stay free to cross,
 so ordinary routing over a full-board pour is unchanged. Geometry: the exact
 KiCad fill (the GUI's live board, else a refill of the source file, memoised
 with the fragility field), else the zone outlines. Nested sub-runs

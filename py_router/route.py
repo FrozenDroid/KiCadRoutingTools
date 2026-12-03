@@ -319,8 +319,8 @@ _FINALIZE_ROUTE_KNOBS = (
     'net_keepouts',
     # #1678: each net's edge clearance under the step's .kicad_dru
     'edge_floors',
-    # #1260: the step's pour barriers, so a casualty reconnect cannot cut
-    # the out-of-scope pours the step itself was kept out of.
+    # #1260: the step's pour barriers, so a casualty reconnect is priced on
+    # the same pours.
     'pour_barriers',
     # #1842: the step's via span, so the finalize's taps, joins and
     # reconnects are vias of the span too (repair_planes reads it here)
@@ -2959,11 +2959,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 # selected nets first, then route; 'only': lay the escapes
                 # and route nothing (via_span.escape_pads). None -> off.
                 via_span_escape: Optional[str] = None,
-                # #1260: the pour islands this run may not cut
+                # #1260: the pour islands this run could only cut
                 # (GridRouteConfig.pour_barriers). None (both fronts) ->
                 # computed from this call's scope; a list is the OUTER run's,
                 # handed to its reconciliation and finalize sub-runs so they
-                # block what it blocked. INTERNAL: no CLI flag, no GUI control.
+                # price what it priced. INTERNAL: no CLI flag, no GUI control.
                 pour_barriers: Optional[List[dict]] = None,
                 # #1285: False = the caller will not write the DRC floors back
                 # (--no-fix-drc-settings / the GUI's "Fix DRC settings after
@@ -7152,8 +7152,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     if _pfg is not None:
         summary['plane_fragility'] = dict(_pfg)
     if _pour_guard_report is not None:
-        # #1260: which out-of-scope pours were blocked as obstacles and which
-        # were left crossable, and from what geometry. Absent when the run had
+        # #1260: which out-of-scope pours were priced and which were left
+        # free to cross, and from what geometry. Absent when the run had
         # no out-of-scope pour (or is a sub-run inheriting its parent's list).
         summary['pour_guard'] = _pour_guard_report
     if impedance_width_clamped:

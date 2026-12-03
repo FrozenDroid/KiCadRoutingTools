@@ -38,13 +38,12 @@ way, which is common when a caller routes a few nets of a poured board.
 Copper laid off the priced search follows the same order. The pad taps'
 via search tries the sites clear of every barrier first
 (`barrier_via_site_filter`, a preference), and a tap whose copper enters a
-barrier (`barrier_entered`) is kept only when no rung finds a clear one.
-The passes that only improve copper the search already laid -- the
-smoothing shortcuts, the neck widening, the interleaved-row plan and the
-#666 bare-ball escape -- still refuse copper that enters a barrier. A
-declined shortcut or widening keeps the copper the search laid, a declined
-row plan leaves the row to the search, and a declined escape leaves the
-ball to the rescue's other rungs.
+barrier (`barrier_entered`) is kept only when no rung finds a clear one;
+the #666 bare-ball escape's dogbone is such a tap. The smoothing shortcuts,
+the neck widening, the interleaved-row plan and the bare-ball escape's
+fanout rung still refuse copper that enters a barrier. A declined shortcut
+or widening keeps the copper the search laid, a declined row plan leaves
+the row to the search, and a declined fanout rung leaves the ball open.
 
 Everything else stays free to cross, which keeps ordinary routing over a
 pour working. A full-board GND pour holds every pad on the board, and a
@@ -67,8 +66,9 @@ Geometry: the exact KiCad fill when it can be had (the GUI's live-board
 provider, else a refill of the source file, both memoised and shared with
 the plane-fragility field), else the zone outlines, which over-cover.
 
-`KICAD_POUR_GUARD=0` turns the guard off, for A/B, and so does
-`KICAD_POUR_BARRIER_COST=0`, which keeps the report.
+`KICAD_POUR_GUARD=0` turns the guard off, for A/B.
+`KICAD_POUR_BARRIER_COST=0` only stops the pricing: the report, the audit,
+the taps' order and the refusals above stay.
 """
 from __future__ import annotations
 
