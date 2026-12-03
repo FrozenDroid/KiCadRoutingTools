@@ -31,7 +31,8 @@ far side; KiCad's default floor, 10 mm^2, or the zone's own in area mode).
 A barrier is a cost, not a wall: `build_base_obstacle_map` and the run's
 track_proximity_cache price every cell of the island and of its clearance
 band (`KICAD_POUR_BARRIER_COST` mm-equivalent per cell, default 0.5), added
-to the plane-fragility cost of the same cell (`barrier_rows_over_fragility`).
+to the plane-fragility cost of the same cell in the default merge
+(`barrier_rows_over_fragility`).
 A route goes round the island when the detour costs less than the crossing,
 and crosses it otherwise. A wall failed every net that had no other way,
 which is common when a caller routes a few nets of a poured board.
@@ -75,7 +76,6 @@ from __future__ import annotations
 
 import math
 import os
-from collections import OrderedDict
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
@@ -455,11 +455,11 @@ def register_barrier_costs(pcb_data, config, track_proximity_cache) -> int:
     return len(rows)
 
 
-#: (id(barrier rows), id(fragility rows)) -> (barrier rows, fragility rows,
-#: barrier row indices, fragility costs). The entry holds both arrays, so
-#: neither id can be reused while the entry is live.
-_FRAGILITY_ON_BARRIER = OrderedDict()
-_FRAGILITY_ON_BARRIER_MAX = 64
+#: fragility cache key -> (barrier rows, fragility rows, barrier row
+#: indices, fragility costs): one entry per pour net, replaced on the first
+#: lookup after the dynamic field publishes a new array for that net. Emptied
+#: when the barrier rows change, so it holds one run's arrays at most.
+_FRAGILITY_ON_BARRIER: Dict[tuple, tuple] = {}
 _PACK_OFF = 1 << 23      # grid coordinates are well inside +/-2^23
 
 
@@ -469,16 +469,10 @@ def _pack_cells(rows):
             | (rows[:, 2].astype(np.int64) + _PACK_OFF))
 
 
-def _fragility_on_barrier(barrier, frag):
-    """(indices into `barrier`, cost) of the `frag` rows on a barrier cell.
-
-    Memoised per pair of arrays: the dynamic fragility field replaces a pour
-    net's array only when a commit changes that pour, and every per-net
-    prepare asks again."""
-    key = (id(barrier), id(frag))
+def _fragility_on_barrier(barrier, key, frag):
+    """(indices into `barrier`, cost) of the `frag` rows on a barrier cell."""
     hit = _FRAGILITY_ON_BARRIER.get(key)
     if hit is not None and hit[0] is barrier and hit[1] is frag:
-        _FRAGILITY_ON_BARRIER.move_to_end(key)
         return hit[2], hit[3]
     near = (np.isin(frag[:, 0], np.unique(barrier[:, 0]))
             & (frag[:, 1] >= barrier[:, 1].min())
@@ -498,33 +492,24 @@ def _fragility_on_barrier(barrier, frag):
         idx = order[pos[on]]
         cost = frag[near][on, 3].astype(np.int64)
     _FRAGILITY_ON_BARRIER[key] = (barrier, frag, idx, cost)
-    while len(_FRAGILITY_ON_BARRIER) > _FRAGILITY_ON_BARRIER_MAX:
-        _FRAGILITY_ON_BARRIER.popitem(last=False)
     return idx, cost
 
 
 def barrier_rows_over_fragility(sources):
-    """The barrier rows of `sources` (track_proximity_cache entries) with the
-    largest plane-fragility cost among `sources` on each row's cell added to
-    its cost; None when `sources` holds no barrier row.
-
-    The map keeps the largest cost a cell is given. Fragility is about 2 mm
-    per cell at a pour's edge and falls to 0 at 2 mm depth. Under that
-    maximum, the barrier cost alone changed nothing within about 1.5 mm of
-    an edge: a route across a narrow barrier island, or along an island's
-    edge, paid what it pays with the guard off. Added to the fragility, a
-    cell of a barrier island always costs more than the same cell of an
-    unguarded pour. Only the per-cell maximum merge needs this: a summing
-    merge adds the two already."""
+    """`sources`' barrier rows, each with the largest fragility cost in
+    `sources` on its cell added, for the per-cell maximum merge; None when
+    `sources` holds no barrier row."""
     barrier = sources.get(BARRIER_CACHE_KEY)
     if barrier is None or not len(barrier):
         return None
     from plane_fragility import is_fragility_key
+    if any(e[0] is not barrier for e in _FRAGILITY_ON_BARRIER.values()):
+        _FRAGILITY_ON_BARRIER.clear()
     extra = None
     for key, rows in sources.items():
         if not is_fragility_key(key) or rows is None or not len(rows):
             continue
-        idx, cost = _fragility_on_barrier(barrier, rows)
+        idx, cost = _fragility_on_barrier(barrier, key, rows)
         if len(idx):
             if extra is None:
                 extra = np.zeros(len(barrier), dtype=np.int64)
