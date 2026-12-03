@@ -255,8 +255,8 @@ the area outside the outline, cutouts) live in a separate per-layer bitmap
 5. **Allowed Cells** - Override for BGA zones at source/target positions
 6. **Source/Target Cells** - Override for track clearance at endpoints
 7. **Free Via Positions** - Same-net through-hole pads, where a layer change costs nothing
-8. **Soft costs** - Stub proximity, per-layer track proximity, plane fragility, history congestion, cross-layer attraction
-9. **Keep-out areas** (stamped as blocked cells by Python) - KiCad `(zone ... (keepout ...))` rule areas blocking tracks and/or vias (per the keepout flags) on their listed layers, or all routing layers if none are listed; User-layer keepout polygons (`--keepout`); net-filtered keep-outs from `.kicad_dru` `disallow` rules, stamped only while a net a rule binds is routing; foreign pours this run cannot repair (#1260)
+8. **Soft costs** - Stub proximity, per-layer track proximity, plane fragility, foreign pours this run cannot repair (#1260), history congestion, cross-layer attraction
+9. **Keep-out areas** (stamped as blocked cells by Python) - KiCad `(zone ... (keepout ...))` rule areas blocking tracks and/or vias (per the keepout flags) on their listed layers, or all routing layers if none are listed; User-layer keepout polygons (`--keepout`); net-filtered keep-outs from `.kicad_dru` `disallow` rules, stamped only while a net a rule binds is routing
 
 ### Building the Obstacle Map
 
@@ -386,7 +386,7 @@ Move costs:
 - Orthogonal move: 1000 (1 grid step), diagonal move: 1414 (sqrt(2) grid steps), each times the layer's cost multiplier (`--layer-costs`, 1000 = 1.0x)
 - Turn: `--turn-cost` (default 1000) per 90° of direction change, so a 45° kink costs half
 - Via (layer change): `via_cost * 1000`, scaled so a via costs the same mm-equivalent detour at any grid step (`--via-cost`, default 75); free at a same-net through-hole pad
-- Soft costs: stub and track proximity, plane fragility, history congestion, a layer-direction preference, minus a cross-layer attraction bonus
+- Soft costs: stub and track proximity, plane fragility, foreign pour barriers (#1260), history congestion, a layer-direction preference, minus a cross-layer attraction bonus
 
 ### Heuristic
 

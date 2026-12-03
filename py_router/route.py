@@ -4874,7 +4874,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                              scoped_rules=scoped_clearance_rules)
     # #1260: a pour island of a zone net outside this run that no routed net
     # has a terminal inside can only be CUT by this run (nothing here repairs
-    # it), so it is an obstacle on every map built from this config. Scope is
+    # it), so every map built from this config prices its cells. Scope is
     # the nets routed or rippable here -- not base_map_exclusions, whose
     # relocatable_plane_ids hold every zone net for tap surgery. A sub-run
     # inherits the outer run's list (pour_barriers) instead of recomputing it.
@@ -4885,9 +4885,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         given=pour_barriers)
     _clk.mark("pour guard (KiCad zone refill + island scan)")
     _reconcile_kwargs['pour_barriers'] = list(config.pour_barriers)
-    # ...and the out-of-scope zone nets it left crossable (a routed net has a
-    # pad inside their pour), whose connectivity the end of the run grades
-    # again on the shipped copper. Outermost run only.
+    # ...and the out-of-scope zone nets this run's copper can cut (a priced
+    # island, or one holding a routed net's pad), whose connectivity the end
+    # of the run grades again on the shipped copper. Outermost run only.
     _pour_audit = None
     if final_reconcile and pour_barriers is None:
         from pour_guard import audit_nets as _pa_nets_of, snapshot_copper
@@ -5164,6 +5164,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # cell cost via the Rust via branch.
     from congestion_field import register_congestion_field
     register_congestion_field(pcb_data, config, track_proximity_cache)
+
+    # #1260: the pour barriers' cost rows, which the base map build stamped
+    # and every per-net prepare clears, merged again from here.
+    from pour_guard import register_barrier_costs
+    register_barrier_costs(pcb_data, config, track_proximity_cache)
 
     # Plane-fragility soft costs (#424 planes-first): near-boundary pour
     # cells (of the EXACT fill when the board file is reachable) cost extra
@@ -10422,8 +10427,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         if return_results and _rd_ka is not None and _ka_shipped is not None:
             _rd_ka['keep_away'] = keep_away_entries(_ka_shipped)
 
-    # #1260: did the shipped copper cut apart a pour the guard left
-    # crossable? A zone net outside --nets is repaired by nothing in this
+    # #1260: did the shipped copper cut apart a pour the guard priced or
+    # left crossable? A zone net outside --nets is repaired by nothing in this
     # run, and the pour's fill in the file is the old one, so the board reads
     # connected until KiCad refills it. Graded on the board this run ships
     # (the written file; the GUI's write model) against the copper it

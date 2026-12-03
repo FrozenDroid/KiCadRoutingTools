@@ -67,7 +67,6 @@ REGISTRY = {
     'plane_region_connector.py:build_base_obstacles': ('composed', '@_area_composed_builder'),
     # stamp only for a composed caller (the call graph is checked)
     'obstacle_map.py:add_rule_area_keepout_obstacles': ('exempt', 'a keep-out area, not a clearance pair'),
-    'obstacle_map.py:add_pour_barrier_obstacles': ('inside', 'build_base_obstacle_map'),
     'obstacle_map.py:_add_segment_obstacle_with_exclusion': ('inside', 'net stubs'),
     'obstacle_map.py:_stamp_rungs_at_own_via': ('inside', 'net stubs / pads / vias'),
     'obstacle_map.py:_mirror_rungs_add': ('inside', 'list stamps'),

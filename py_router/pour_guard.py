@@ -17,7 +17,7 @@ crossing, and the cost is zero in the middle of it. #1260's board is that
 case: a 12 mm pour of ZONE_NET across the full height between SIG's two
 pads, and `route.py --nets SIG` drew SIG straight through it.
 
-The guard is topological rather than a cost. A routed net that enters a
+The guard finds such islands topologically. A routed net that enters a
 fill island must leave it again unless one of its terminals (a pad, via or
 stub end) lies inside the island or one of its holes. A path that enters an
 island and leaves it again joins two points of the island's outer boundary,
@@ -28,19 +28,33 @@ Such an island is a BARRIER when the cut would cost something: it touches
 two or more of its own net's pads, vias or tracks (the cut can separate
 them), or one, and is at least the minimum island area (the cut loses the
 far side; KiCad's default floor, 10 mm^2, or the zone's own in area mode).
-`build_base_obstacle_map` stamps a barrier as a hard track and via keep-out,
-at the larger of the pair clearance and the zone's own clearance, like a pad
-or an existing track of another net. Routing goes around it, or the net
-fails.
+A barrier is a cost, not a wall: `build_base_obstacle_map` and the run's
+track_proximity_cache price every cell of the island and of its clearance
+band (`KICAD_POUR_BARRIER_COST` mm-equivalent per cell, default 0.5), so a
+route goes round the island when the detour is cheaper and crosses it when
+nothing else connects its net. A wall failed every net that had no other
+way, which is common when a caller routes a few nets of a poured board.
 
-Everything else stays crossable, which keeps ordinary routing over a pour
-working. A full-board GND pour holds every pad on the board, and a track
-leaving a pad inside it opens a slot from a hole to the outer edge, which
-divides nothing. A small island on one pad loses only a sliver of copper to
-a cut. Another net CAN still cut an island that holds a routed terminal, so
-the outermost run grades those zone nets again on the copper it ships
-(`audit_pour_cuts`) and names any it left with more disconnected pads than
-the input had. The audit reports; it does not refuse.
+Copper laid off the priced search follows the same order. The pad taps'
+via search tries the sites clear of every barrier first
+(`barrier_via_site_filter`, a preference), and a tap whose copper enters a
+barrier (`barrier_entered`) is kept only when no rung finds a clear one.
+The passes that only improve copper the search already laid -- the
+smoothing shortcuts, the neck widening, the interleaved-row plan and the
+#666 bare-ball escape -- still refuse copper that enters a barrier. A
+declined shortcut or widening keeps the copper the search laid, a declined
+row plan leaves the row to the search, and a declined escape leaves the
+ball to the rescue's other rungs.
+
+Everything else stays free to cross, which keeps ordinary routing over a
+pour working. A full-board GND pour holds every pad on the board, and a
+track leaving a pad inside it opens a slot from a hole to the outer edge,
+which divides nothing. A small island on one pad loses only a sliver of
+copper to a cut. A route can cut a barrier it paid for, and another net can
+cut an island that holds a routed terminal, so the outermost run grades
+those zone nets again on the copper it ships (`audit_pour_cuts`) and names
+any it left with more disconnected pads than the input had. The audit
+reports; it does not refuse.
 
 Scope: the zone nets outside the run, which are the ones the finalize
 excludes (`matches_net_filter` against the caller's net filter, the finalize's
@@ -53,7 +67,8 @@ Geometry: the exact KiCad fill when it can be had (the GUI's live-board
 provider, else a refill of the source file, both memoised and shared with
 the plane-fragility field), else the zone outlines, which over-cover.
 
-`KICAD_POUR_GUARD=0` turns the guard off, for A/B.
+`KICAD_POUR_GUARD=0` turns the guard off, for A/B, and so does
+`KICAD_POUR_BARRIER_COST=0`, which keeps the report.
 """
 from __future__ import annotations
 
@@ -63,6 +78,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 
+import env_knobs
 from kicad_parser import pour_zones
 
 
@@ -308,7 +324,9 @@ def compute_pour_barriers(pcb_data, layers, routed_ids, net_names,
     `barriers` is what `GridRouteConfig.pour_barriers` holds, one entry per
     (net, layer) with a barrier island: {'net', 'layer', 'polygons',
     'clearance'}. `report` is the JSON-ready account: the geometry source
-    and, per (net, layer), the islands blocked and left crossable."""
+    and, per (net, layer), the barrier islands (`blocked_islands`, a name
+    kept from when they were walls; they are priced now) and the islands
+    left free to cross."""
     oos = out_of_scope_zone_nets(pcb_data, net_names, routed_ids, layers)
     if not oos:
         return [], None
@@ -373,7 +391,6 @@ def install_pour_barriers(config, pcb_data, routed_ids, net_names,
     `given` is a parent run's list (a nested sub-run inherits it rather than
     recomputing from its own narrower scope); an empty list is a real answer,
     "the parent blocked nothing"."""
-    import env_knobs
     if given is not None:
         config.pour_barriers = list(given)
         return None
@@ -390,8 +407,10 @@ def install_pour_barriers(config, pcb_data, routed_ids, net_names,
             print(f"Pour guard (#1260): {r['net']} pour on {r['layer']} is "
                   f"outside this run's nets, and no routed net has a pad "
                   f"inside {r['blocked_islands']} of its island(s) "
-                  f"({r['blocked_mm2']} mm^2) -- blocked, so no track cuts "
-                  f"them (KICAD_POUR_GUARD=0 reverts)")
+                  f"({r['blocked_mm2']} mm^2) -- priced at "
+                  f"{env_knobs.POUR_BARRIER_COST:g} mm per cell, so a track "
+                  f"crosses them only where no detour is cheaper "
+                  f"(KICAD_POUR_GUARD=0 reverts)")
         left = []
         if r['crossable_islands']:
             left.append(f"{r['crossable_islands']} hold a routed net's "
@@ -404,13 +423,38 @@ def install_pour_barriers(config, pcb_data, routed_ids, net_names,
                   f"islands left crossable -- {'; '.join(left)}")
     if report['source'] == 'zone_outlines' and barriers:
         print(f"Pour guard (#1260): no exact fill ({report['why']}); "
-              f"blocking the zone OUTLINES, which cover more than the fill")
+              f"pricing the zone OUTLINES, which cover more than the fill")
     return report
+
+
+#: track_proximity_cache key of the barrier cost rows
+BARRIER_CACHE_KEY = ('pour_barrier',)
+
+
+def barrier_cell_cost(config) -> int:
+    """Per-cell cost units of a barrier island (`KICAD_POUR_BARRIER_COST`
+    mm-equivalent through `config.cell_cost`); 0 prices nothing."""
+    mm = env_knobs.POUR_BARRIER_COST
+    return config.cell_cost(mm) if mm > 0 else 0
+
+
+def register_barrier_costs(pcb_data, config, track_proximity_cache) -> int:
+    """Publish the `config.pour_barriers` cost rows under BARRIER_CACHE_KEY,
+    so every per-net prepare merges them again after it clears the map's
+    proximity costs. Returns the number of cells priced."""
+    from obstacle_map import pour_barrier_cost_rows
+    rows = pour_barrier_cost_rows(pcb_data, config,
+                                  obstacle_clearance=config.obstacle_clearance)
+    if len(rows):
+        track_proximity_cache[BARRIER_CACHE_KEY] = rows
+    else:
+        track_proximity_cache.pop(BARRIER_CACHE_KEY, None)
+    return len(rows)
 
 
 def _barrier_keepouts(config, pcb_data):
     """[(net, layer, polygons, bbox, clearance)] of the `config.pour_barriers`
-    islands, at the clearance `add_pour_barrier_obstacles` stamps."""
+    islands, at the clearance `pour_barrier_cost_rows` prices."""
     name_to_id = {n.name: nid for nid, n in (pcb_data.nets or {}).items()}
     rows = []
     for b in getattr(config, 'pour_barriers', None) or ():
@@ -429,8 +473,8 @@ def _barrier_keepouts(config, pcb_data):
 
 def barrier_track_clear_fn(config, pcb_data):
     """A (x1, y1, x2, y2, layer, w) -> bool predicate: does a track keep out
-    of every pour barrier island, at the clearance `add_pour_barrier_obstacles`
-    stamps? None when the run has no barrier. For the passes that move copper
+    of every pour barrier island, at the clearance `pour_barrier_cost_rows`
+    prices? None when the run has no barrier. For the passes that move copper
     after the router: a shortcut must not undo the detour it took round one."""
     from check_drc import _segment_to_polys_distance
     rows = _barrier_keepouts(config, pcb_data)
@@ -461,9 +505,10 @@ def _via_enters(row, x, y, size) -> bool:
 
 
 def barrier_via_site_filter(config, pcb_data, via_size: float):
-    """An (x, y) -> bool predicate: may a through via sit at (x, y) outside
+    """An (x, y) -> bool predicate: does a through via at (x, y) stay outside
     every pour barrier's keep-out? None when the run has no barrier. For the
-    pad taps' via search, which `add_pour_barrier_obstacles` never reaches."""
+    pad taps' via search, which prices no cell: it tries the sites this
+    accepts first."""
     rows = _barrier_keepouts(config, pcb_data)
     if not rows:
         return None
@@ -580,22 +625,23 @@ def _open_pads(board, net_id) -> int:
 
 
 def audit_nets(report) -> List[str]:
-    """The out-of-scope zone nets a run's copper could still cut apart: those
-    with an island the guard left crossable because a routed net has a
-    terminal inside it. A barrier island is not entered, and a minor one has
-    at most one anchor, so neither can come apart."""
+    """The out-of-scope zone nets a run's copper could cut apart: those with
+    a barrier island, which a route may cross where it pays the cost, and
+    those with an island left crossable because a routed net has a terminal
+    inside it. A minor island has at most one anchor, so it cannot come
+    apart."""
     if not report:
         return []
     return sorted({r['net'] for r in report.get('pours') or []
-                   if r.get('crossable_islands')})
+                   if r.get('crossable_islands') or r.get('blocked_islands')})
 
 
 def audit_pour_cuts(before_board, before_copper, after_board, after_copper,
                     net_names) -> List[dict]:
     """[{'net', 'open_pads_before', 'open_pads_after'}] for each of
     `net_names` (two or more pads) that the run left with MORE disconnected
-    pads than the input had: its pour was cut where the guard let tracks
-    cross. Both states are graded the same way, so the raster model's own
+    pads than the input had: a track cut its pour, across an island the
+    guard priced or left free to cross. Both states are graded the same way, so the raster model's own
     error cancels."""
     from plane_fill_model import CopperView
     before = CopperView(before_board, *before_copper)
@@ -624,5 +670,6 @@ def format_pour_cuts(rows) -> str:
                      f"{r['open_pads_after']} open pads)" for r in rows)
     return (f"Pour cut (#1260): {what} -- this run's copper cut the pour of "
             f"a zone net outside its nets, where a routed net's pad inside "
-            f"the pour kept it crossable; nothing in this run repairs it, so "
-            f"route that net in a later step or reroute the crossing")
+            f"the pour kept it crossable or no detour round it was cheaper; "
+            f"nothing in this run repairs it, so route that net in a later "
+            f"step or reroute the crossing")

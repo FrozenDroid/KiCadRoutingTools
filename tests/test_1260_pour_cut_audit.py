@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """A run that cuts an out-of-scope pour apart says so (#1260).
 
-The pour guard (test_1260_pour_guard.py) blocks a pour island no routed net
-has a terminal inside. An island that DOES hold one stays crossable, since
-ordinary routing over a full-board pour depends on it. Another routed net
-can still cut that island apart. Before this audit the run reported plain
-SUCCESS when that happened.
+The pour guard (test_1260_pour_guard.py) prices a pour island no routed net
+has a terminal inside, and a route crosses it where nothing else connects
+its net. An island that DOES hold one stays free to cross, since ordinary
+routing over a full-board pour depends on it. Either way a routed net can
+cut the island apart. Before this audit the run reported plain SUCCESS when
+that happened.
 
 The board: a ZONE_NET pour 12 mm wide across the full height, with
 ZONE_NET's two pads at (20, 5) and (20, 25), joined only by the pour. SIG's
@@ -17,15 +18,15 @@ JSON_SUMMARY_MIN.
 
 Rows:
   * route.py end to end on that board: the cut is reported, and
-    check_connected agrees that ZONE_NET is open. Control: the board without
-    SIG has no routed terminal in the island, so the guard blocks it, SIG2
-    fails and there is nothing to report;
+    check_connected agrees that ZONE_NET is open. The board without SIG has
+    no routed terminal in the island, so the guard prices it; SIG2 has no
+    other way, crosses it, and that cut is reported too;
   * audit_pour_cuts in process, before and after copper chosen directly: a
     track across the pour reports ZONE_NET 0 -> 1+ open pads (both states
     read through one board object, so a shared fill cache would hide it), a
     track that stops short of it or a cut the input already had reports
     nothing, and the board's own fill cache is left alone;
-  * audit_nets: only nets with a crossable island are audited.
+  * audit_nets: the nets with a crossable or a priced island are audited.
 
     python3 tests/test_1260_pour_cut_audit.py
 """
@@ -118,8 +119,8 @@ def test_end_to_end(tmp):
         check("the grader agrees ZONE_NET is open on the written board",
               'ZONE_NET' in g.stdout and g.returncode == 1, gout[-400:])
 
-    # Control: without SIG (whose J1 made the island crossable) the guard
-    # blocks the island, SIG2 fails, and there is no cut to report.
+    # Without SIG (whose J1 made the island crossable) the guard prices the
+    # island. SIG2 has no other way, so it crosses, and the audit names it.
     src2 = write_crosscut(os.path.join(tmp, 'alone.kicad_pcb'), with_j1=False)
     out2 = os.path.join(tmp, 'alone_out.kicad_pcb')
     r2 = run_utils.check(PY + [ROUTE, src2, out2, '--nets', 'SIG2',
@@ -127,9 +128,10 @@ def test_end_to_end(tmp):
                          accept=True)
     log2 = r2.stdout + r2.stderr
     mins2 = json.loads(re.findall(r'JSON_SUMMARY_MIN: (\{.*\})', log2)[-1])
-    check("control: with no routed terminal inside, the island is a barrier "
-          "and nothing is cut", mins2.get('failed_single') == ['SIG2']
-          and 'Pour cut' not in log2 and 'pour_cuts' not in mins2, str(mins2))
+    check("with no routed terminal inside, the island is priced, SIG2 "
+          "crosses it as its only way, and the cut is reported",
+          mins2.get('routed') == 1 and 'Pour cut (#1260): ZONE_NET' in log2
+          and mins2.get('pour_cuts'), str(mins2))
 
 
 def test_in_process(tmp):
@@ -164,8 +166,9 @@ def test_in_process(tmp):
     rep = {'pours': [{'net': 'A', 'crossable_islands': 1},
                      {'net': 'B', 'crossable_islands': 0, 'blocked_islands': 2},
                      {'net': 'C', 'crossable_islands': 0, 'minor_islands': 3}]}
-    check("audit_nets: only nets with a crossable island",
-          pour_guard.audit_nets(rep) == ['A'] and pour_guard.audit_nets(None) == [])
+    check("audit_nets: the nets with a crossable or a priced island",
+          pour_guard.audit_nets(rep) == ['A', 'B']
+          and pour_guard.audit_nets(None) == [])
 
 
 def main():

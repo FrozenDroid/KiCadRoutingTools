@@ -9,16 +9,16 @@ On such a run the escape via could only reach forbidden copper, and when the
 net still failed the rescue shipped it. Found on #1260's board: `route.py
 --nets SIG --layers F.Cu` failed SIG and left a via-in-pad down to B.Cu on
 each of SIG's two pads. The same happened with a keep-out across the route
-instead of a pour.
+instead of a pour, and only the keep-out still fails SIG: the pour guard
+now prices the pour instead of walling it, so SIG routes through it.
 
 `net_rescue.escape_has_routable_layer` now gates the escape: the pad's
 layer must be routable, and so must another layer for the via to reach.
 
 Rows (the boards are written here from s-expressions; the suite image has
 no KiCad):
-  * route.py on the 2-layer board with a ZONE_NET pour across the route,
-    and on the same board with an F.Cu keep-out instead: SIG fails, and the
-    written board has no via and no copper on B.Cu;
+  * route.py on the 2-layer board with an F.Cu keep-out across the route:
+    SIG fails, and the written board has no via and no copper on B.Cu;
   * control: a keep-out across BOTH layers with `--layers F.Cu B.Cu`. SIG
     still fails, and the rescue still lays its escape vias, because both
     layers are routable (and, #1778, withdraws them, since they bought
@@ -41,7 +41,7 @@ for _d in ('py_router', 'tests'):
     sys.path.insert(0, os.path.join(ROOT, _d))
 
 import run_utils                                              # noqa: E402
-from test_1260_pour_guard import write_board, _HEAD, _edge, _pad_fp  # noqa: E402
+from test_1260_pour_guard import _HEAD, _edge, _pad_fp  # noqa: E402
 
 RUN_ALL_TIMEOUT = 900
 ROUTE = run_utils.tool('route.py')
@@ -97,10 +97,8 @@ def route(src, out, layers):
 
 
 def test_end_to_end(tmp):
-    pour = write_board(os.path.join(tmp, 'pour.kicad_pcb'), 'full')
     ko_f = write_keepout_board(os.path.join(tmp, 'ko_f.kicad_pcb'), ['F.Cu'])
-    for name, src in (('pour across the route', pour),
-                      ('F.Cu keep-out across the route', ko_f)):
+    for name, src in (('F.Cu keep-out across the route', ko_f),):
         mins, vias, on_bcu, log = route(
             src, os.path.join(tmp, f'{len(name)}_out.kicad_pcb'), ['F.Cu'])
         check(f"{name}, --layers F.Cu: SIG fails",
