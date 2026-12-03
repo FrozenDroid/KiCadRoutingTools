@@ -8429,9 +8429,12 @@ def _neck_zone_exact_fits(seg, pcb_data, net_id: int, config) -> bool:
 
     It returns False -- the grid's verdict stands -- wherever the routing map
     holds something these measures do not model within reach: the board
-    edge, a drill hole with no copper ring around it, a keep-out, a pour
-    barrier, a BGA zone, a filled copper graphic; on a net with a pair-exact
-    rule (#1293/#1295); and with no board to measure against."""
+    edge, a drill hole with no copper ring around it, a keep-out, a BGA
+    zone, a filled copper graphic; on a net with a pair-exact rule
+    (#1293/#1295); and with no board to measure against. It also returns
+    False near a pour barrier island (#1260), whose cost the map holds and
+    these measures do not charge: a widening there keeps the grid's
+    verdict."""
     if (pcb_data is None or getattr(pcb_data, 'board_info', None) is None
             or not hasattr(pcb_data, 'segments') or not hasattr(pcb_data, 'vias')
             or not hasattr(pcb_data, 'pads_by_net')):
