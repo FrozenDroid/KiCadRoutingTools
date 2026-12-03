@@ -461,7 +461,7 @@ src/
   on a 45-degree step; 0, the default, routes as before. Per-cell proximity
   costs are charged per step, so a diagonal step crossed 1.414 cells of
   length for one cell's cost, and every proximity field made diagonals
-  cheaper per mm than axis runs: on the V-Light controller's USB nets a
+  cheaper per mm than axis runs: on a USB controller board's USB nets a
   per-step penalty of 2000 still left 37% of the length diagonal. With the
   knob on, a diagonal step pays its proximity per length and then the
   surcharge on its length and proximity cost. The penalty is never

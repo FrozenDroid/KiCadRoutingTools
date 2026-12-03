@@ -11611,9 +11611,9 @@ def _retry_plane_cut(args, rc: int) -> int:
     finalize joined regions, the oracle had links, or a pour net ships
     split), route once more with the MPS rounds reversed. The MPS order can
     route last a net that the earlier nets' tracks boxed in, and its detour
-    cuts the plane (V-Light: USB_CC2 looped around USB_CC1's and USB_DM's
-    back-layer runs at the USB-C socket). The child process writes a
-    temporary output; it ships when it exits 0 or as this run does, ships no
+    cuts the plane (on a USB-C board, one CC net looped around the other CC
+    net's and a data net's back-layer runs at the socket). The child process
+    writes a temporary output; it ships when it exits 0 or as this run does, ships no
     more split planes and open pad pairs, and is better in one of those or in
     its plane-repair item count (_plane_cut_better). Returns the exit code of
     the output that ships, PLANE_SPLIT_EXIT included (_split_plane_exit).

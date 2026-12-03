@@ -5,7 +5,7 @@ board whose B.Cu GND pour a SIG track cuts in two, with a SIG track over it
 on F.Cu, so no join can cross. Routing SIG2 and GND there leaves GND split:
 the run routes once more with the MPS rounds reversed, keeps its first board
 because the second is no better, and exits PLANE_SPLIT_EXIT under
---escalation off. The V-Light USB-C board of #277, where the reversed order
+--escalation off. The USB-C board of #277, where the reversed order
 ships the better board, is the measured case for keeping the child's.
 """
 import json
