@@ -5940,12 +5940,15 @@ def _draw_at_own_via(vias, pcb_data, net_id: int, config, obstacles) -> None:
     the net's OWN via (config.net_via_sizes) wherever that is legal at the
     net's own via-legality rung.
 
-    A multipoint net is SEARCHED at the run's via, so its paths -- and
-    whether it completes -- are what they would be with no class via; only
-    the vias change. A via whose cell is legal for the class via is drawn at
-    it; the rest keep the run's via and are disclosed as a descent in the
+    Outside ``--escalation off`` a multipoint net is SEARCHED at the run's
+    via (_multipoint_search_config), so its paths -- and whether it
+    completes -- are what they would be with no class via; only the vias
+    change. A via whose cell is legal for the class via is drawn at it; the
+    rest keep the run's via and are disclosed as a descent in the
     design_rules ledger. A via another mechanism already sized (an in-pad or
-    rung-1 shrink) keeps its size."""
+    rung-1 shrink) keeps its size. Under ``--escalation off`` the net was
+    searched at its own via, so its vias are already that size and this
+    changes nothing."""
     sizes = getattr(config, 'net_via_sizes', None) or {}
     own = sizes.get(net_id)
     if not own or not vias:
@@ -5978,6 +5981,20 @@ def _draw_at_own_via(vias, pcb_data, net_id: int, config, obstacles) -> None:
                        'multipoint via kept at the run size', count=kept)
 
 
+def _multipoint_search_config(config: GridRouteConfig, pcb_data,
+                               net_id: int) -> GridRouteConfig:
+    """The config a multipoint net is searched with. Under ``--escalation
+    off`` the run promised the board's rules, so a via below the net's class
+    via is a violation rather than a descent: the net is searched at its own
+    via and rung, as a two-pad net always is (_per_net_via_config).
+    Otherwise it is searched at the run's via, and _draw_at_own_via enlarges
+    each via where the class via fits."""
+    from fab_tiers import rules_are_promised
+    if rules_are_promised():
+        return _per_net_via_config(config, pcb_data, net_id)
+    return config
+
+
 def route_multipoint_main(pcb_data: PCBData, net_id: int, config: GridRouteConfig,
                           obstacles: 'GridObstacleMap', *args, **kwargs) -> Optional[dict]:
     """Phase 1 of multi-point routing; see `_route_multipoint_main_impl`.
@@ -5992,7 +6009,9 @@ def route_multipoint_main(pcb_data: PCBData, net_id: int, config: GridRouteConfi
         # #2020: a pour of this net no copper touches gets one tap first
         with _bare_pour_taps(pcb_data, net_id, cfg, obstacles) as taps:
             res = _route_multipoint_main_impl(
-                pcb_data, net_id, cfg, obstacles, *args, **kwargs)
+                pcb_data, net_id,
+                _multipoint_search_config(cfg, pcb_data, net_id), obstacles,
+                *args, **kwargs)
         return _with_tap_copper(res, taps)
 
 
@@ -6968,7 +6987,10 @@ def route_multipoint_taps(
             # be lifted a second time.
             work = obstacles if free_vias is not None else obstacles.clone()
             result = _route_multipoint_taps_impl(
-                pcb_data, net_id, config_for_nets(pcb_data, (net_id,), config),
+                pcb_data, net_id,
+                _multipoint_search_config(
+                    config_for_nets(pcb_data, (net_id,), config),
+                    pcb_data, net_id),
                 work, main_result,
                 global_offset, global_total, global_failed, ring_cells, ring_rungs)
             return result
