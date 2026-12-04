@@ -1,3 +1,31 @@
+c732bf680411551730e0799094bb4f269e7b7da7 2026-12-04 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Gate record for the FrozenDroid fork release v0.24.2+verdigris.6 (a CLI build for
+Verdigris), a hand audit of the range 5daaffc0..c732bf68: two commits.
+Under --escalation off, 30f160f9 searches a multipoint net at its own class
+via and that via's legality rung instead of at the run's via, and c732bf68
+keeps that rung when the per-net via config is derived a second time (a
+Phase 1 retry). This release also carries the pour fix of the entry below.
+(A) Flags and results data: no new CLI flag, batch_route kwarg or results-data
+  key. The change sits in route_multipoint_main and route_multipoint_taps,
+  which batch_route calls for both fronts, and it reads the escalation
+  policy that the GUI's escalation control also sets.
+(B) GATES: tests/gui_parity test_engine_kwarg_parity and
+  test_manifest_plan_parity pass with the range.
+
+5daaffc00f6d0f820f07e7002c5f620bd2d32d5f 2026-12-04 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Gate record for the FrozenDroid fork release v0.24.2+verdigris.6 (a CLI build for
+Verdigris), a hand audit of the range 67ae32f2..5daaffc0: six commits.
+The sixth rewords comments and docs only. The other five change the #1260
+pour guard: a fill island of an out-of-scope zone net is now priced per cell
+(KICAD_POUR_BARRIER_COST) instead of blocked, and the cost is added on top of
+plane fragility.
+(A) Flags and results data: no new CLI flag, batch_route kwarg or results-data
+  key. KICAD_POUR_BARRIER_COST is an environment knob, read by both fronts.
+  The new register_barrier_costs call sits inside batch_route, which the GUI
+  also calls, so both fronts price the same pours.
+(B) GATES: tests/gui_parity test_engine_kwarg_parity and
+  test_manifest_plan_parity pass with the range.
+
 0a6feba17f667596c1683bb859208e32440ef36f 2026-12-01 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
 Gate record for the FrozenDroid fork release v0.24.2+verdigris.5 (a CLI build for
 Verdigris), a hand audit of the range 1937b9ec..0a6feba1: one commit.
