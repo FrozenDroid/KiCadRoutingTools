@@ -1704,10 +1704,9 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                     if _short666 is None and _drills_too_close(
                             _gvias, config.hole_to_hole_clearance):
                         _short666 = 'via'
-                    # ...and against the pour islands this run must not cut
-                    # (#1260, #1783): the fanout ladder's maps never get them,
-                    # and it runs exactly when the dogbone tap above refused
-                    # copper that entered one.
+                    # ...and against the pour islands this run could only cut
+                    # (#1260, #1783): the fanout ladder's maps never price
+                    # them, so this rung refuses copper that enters one.
                     if _short666 is None:
                         from pour_guard import barrier_entered
                         _cut666 = barrier_entered(config, pcb_data, _gsegs, _gvias,

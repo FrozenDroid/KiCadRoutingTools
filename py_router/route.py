@@ -319,8 +319,8 @@ _FINALIZE_ROUTE_KNOBS = (
     'net_keepouts',
     # #1678: each net's edge clearance under the step's .kicad_dru
     'edge_floors',
-    # #1260: the step's pour barriers, so a casualty reconnect cannot cut
-    # the out-of-scope pours the step itself was kept out of.
+    # #1260: the step's pour barriers, so a casualty reconnect is priced on
+    # the same pours.
     'pour_barriers',
     # #1842: the step's via span, so the finalize's taps, joins and
     # reconnects are vias of the span too (repair_planes reads it here)
@@ -2959,11 +2959,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 # selected nets first, then route; 'only': lay the escapes
                 # and route nothing (via_span.escape_pads). None -> off.
                 via_span_escape: Optional[str] = None,
-                # #1260: the pour islands this run may not cut
+                # #1260: the pour islands this run could only cut
                 # (GridRouteConfig.pour_barriers). None (both fronts) ->
                 # computed from this call's scope; a list is the OUTER run's,
                 # handed to its reconciliation and finalize sub-runs so they
-                # block what it blocked. INTERNAL: no CLI flag, no GUI control.
+                # price what it priced. INTERNAL: no CLI flag, no GUI control.
                 pour_barriers: Optional[List[dict]] = None,
                 # #1285: False = the caller will not write the DRC floors back
                 # (--no-fix-drc-settings / the GUI's "Fix DRC settings after
@@ -4874,7 +4874,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                              scoped_rules=scoped_clearance_rules)
     # #1260: a pour island of a zone net outside this run that no routed net
     # has a terminal inside can only be CUT by this run (nothing here repairs
-    # it), so it is an obstacle on every map built from this config. Scope is
+    # it), so every map built from this config prices its cells. Scope is
     # the nets routed or rippable here -- not base_map_exclusions, whose
     # relocatable_plane_ids hold every zone net for tap surgery. A sub-run
     # inherits the outer run's list (pour_barriers) instead of recomputing it.
@@ -4885,9 +4885,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         given=pour_barriers)
     _clk.mark("pour guard (KiCad zone refill + island scan)")
     _reconcile_kwargs['pour_barriers'] = list(config.pour_barriers)
-    # ...and the out-of-scope zone nets it left crossable (a routed net has a
-    # pad inside their pour), whose connectivity the end of the run grades
-    # again on the shipped copper. Outermost run only.
+    # ...and the out-of-scope zone nets this run's copper can cut (a priced
+    # island, or one holding a routed net's pad), whose connectivity the end
+    # of the run grades again on the shipped copper. Outermost run only.
     _pour_audit = None
     if final_reconcile and pour_barriers is None:
         from pour_guard import audit_nets as _pa_nets_of, snapshot_copper
@@ -5164,6 +5164,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # cell cost via the Rust via branch.
     from congestion_field import register_congestion_field
     register_congestion_field(pcb_data, config, track_proximity_cache)
+
+    # #1260: the pour barriers' cost rows, which the base map build stamped
+    # and every per-net prepare clears, merged again from here.
+    from pour_guard import register_barrier_costs
+    register_barrier_costs(pcb_data, config, track_proximity_cache)
 
     # Plane-fragility soft costs (#424 planes-first): near-boundary pour
     # cells (of the EXACT fill when the board file is reachable) cost extra
@@ -7147,8 +7152,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     if _pfg is not None:
         summary['plane_fragility'] = dict(_pfg)
     if _pour_guard_report is not None:
-        # #1260: which out-of-scope pours were blocked as obstacles and which
-        # were left crossable, and from what geometry. Absent when the run had
+        # #1260: which out-of-scope pours were priced and which were left
+        # free to cross, and from what geometry. Absent when the run had
         # no out-of-scope pour (or is a sub-run inheriting its parent's list).
         summary['pour_guard'] = _pour_guard_report
     if impedance_width_clamped:
@@ -10422,8 +10427,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         if return_results and _rd_ka is not None and _ka_shipped is not None:
             _rd_ka['keep_away'] = keep_away_entries(_ka_shipped)
 
-    # #1260: did the shipped copper cut apart a pour the guard left
-    # crossable? A zone net outside --nets is repaired by nothing in this
+    # #1260: did the shipped copper cut apart a pour the guard priced or
+    # left crossable? A zone net outside --nets is repaired by nothing in this
     # run, and the pour's fill in the file is the old one, so the board reads
     # connected until KiCad refills it. Graded on the board this run ships
     # (the written file; the GUI's write model) against the copper it
@@ -11606,9 +11611,9 @@ def _retry_plane_cut(args, rc: int) -> int:
     finalize joined regions, the oracle had links, or a pour net ships
     split), route once more with the MPS rounds reversed. The MPS order can
     route last a net that the earlier nets' tracks boxed in, and its detour
-    cuts the plane (V-Light: USB_CC2 looped around USB_CC1's and USB_DM's
-    back-layer runs at the USB-C socket). The child process writes a
-    temporary output; it ships when it exits 0 or as this run does, ships no
+    cuts the plane (on a USB-C board, one CC net looped around the other CC
+    net's and a data net's back-layer runs at the socket). The child process
+    writes a temporary output; it ships when it exits 0 or as this run does, ships no
     more split planes and open pad pairs, and is better in one of those or in
     its plane-repair item count (_plane_cut_better). Returns the exit code of
     the output that ships, PLANE_SPLIT_EXIT included (_split_plane_exit).

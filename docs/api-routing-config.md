@@ -358,6 +358,7 @@ otherwise invisible in flag tables:
 | Field | Env knob | Default | What it prices |
 |-------|----------|---------|----------------|
 | Plane fragility | `KICAD_PLANE_FRAGILITY_COST` | **2.0 = ON** | Cells near pour boundaries/necks, so signals do not bisect a plane. The LARGEST default field (10x the stub tier). `0` reverts. Which copper it was rasterized from is disclosed in `JSON_SUMMARY.plane_fragility` (below). |
+| Pour barriers (#1260) | `KICAD_POUR_BARRIER_COST` | **0.5 = ON** | Every cell of an out-of-scope pour island this run could only cut, and its clearance band, at one flat cost (see "Pour guard (#1260)" below). `0` prices nothing; `KICAD_POUR_GUARD=0` also drops the report. |
 | Congestion v1 | `KICAD_CONGESTION_COST` | 0 = off | All-layer copper-density field. |
 | Congestion v2 | `KICAD_CONGESTION2_COST` | 0 = off | Demand/capacity bins, owner-exempt (your own destination does not repel you). A source in the layer-map composition pass since d52f1c2 (#585 item 7): sums in sum mode, max-mode unchanged by commutativity. |
 | History congestion | `KICAD_HISTORY_COST` | **0.1 = ON** | PathFinder-style negotiated congestion (#590): per-CELL, CUMULATIVE conflict history for the rest of the call. On by default since 2026-08-13; `0` turns it off. See below. |
@@ -392,7 +393,7 @@ timing census (#831)").
 
 ##### Pour guard (#1260): an out-of-scope pour the run could only cut
 
-Not a cost: a hard obstacle. Routing through another net's pour is normal (the
+A cost, not a wall. Routing through another net's pour is normal (the
 refill clears around the track), but a track that crosses a pour island from
 edge to edge cuts it in two, and KiCad's refill then deletes the piece that no
 longer touches a pad of the pour's net, or leaves that net open if the pour was
@@ -400,30 +401,42 @@ its only connection. For a zone net in the run's scope the plane finalize
 repairs that; for one outside it (not matched by the caller's net filter, the
 `finalize_excluded_nets`) nothing does.
 
-So `batch_route` (`pour_guard.install_pour_barriers`, both fronts) blocks each
+So `batch_route` (`pour_guard.install_pour_barriers`, both fronts) prices each
 fill island of an out-of-scope pour on a routing layer when **no routed net has
 a terminal inside it** (a pad, via or track end, holes included: a net with no
 terminal inside can enter the island only to cross it) and a cut would cost
 something. The island must touch two or more of its own net's pads, vias or
 tracks, or touch one and be at least the minimum island area (the zone's own in
 area-removal mode, else KiCad's default, 10 mm^2). The barriers land in
-`GridRouteConfig.pour_barriers`, and every `build_base_obstacle_map` stamps
-them as track and via keep-outs at the larger of the pair clearance and the
-zone's own clearance. Copper placed off those maps is held to the same keep-out
-(#1783): the pad taps' via search skips a site inside it
-(`pour_guard.barrier_via_site_filter`) and a tap whose via or trace still
-enters it is refused (`pour_guard.barrier_entered`; the part of a trace lying
-on its own pad's copper is not measured, since the fill already clears the
-pad there), which covers the #189
-via-in-pad unblock and its #535 off-pad escape and the net rescue's #666
-bare-ball escape, whose fanout-rescue rung asks the same; a pad no clear site
-reaches stays open, as the A* would leave it. Islands that hold a routed terminal stay crossable, so
-ordinary routing over a full-board pour is unchanged. Geometry: the exact KiCad
-fill (the GUI's live board, else a refill of the source file, memoised with the
-fragility field), else the zone outlines. Nested sub-runs (reconciliation laps,
-finalize repairs) inherit the outer run's list through the internal
-`pour_barriers` kwarg. `KICAD_POUR_GUARD=0` turns the guard off. The account is
-in `JSON_SUMMARY.pour_guard`:
+`GridRouteConfig.pour_barriers`. Every `build_base_obstacle_map` stamps their
+cells, and the band of half a track plus the larger of the pair clearance and
+the zone's own clearance round them, as a layer proximity cost of
+`KICAD_POUR_BARRIER_COST` mm-equivalent per cell (default 0.5; the run's
+`track_proximity_cache` carries the same rows into every per-net prepare). The
+default merge keeps each cell's largest cost, so there
+`pour_guard.barrier_rows_over_fragility` adds the cell's plane-fragility cost
+to the barrier rows, and a barrier cell costs more than the same cell of an
+unguarded pour. The sum merge (`KICAD_PROXIMITY_SUM=1`) adds the two by itself; `softcap`
+adds a fraction of the barrier cost, and `zoned` none inside a BGA escape
+field. A route therefore goes round such an island when the detour costs less
+than the crossing, and crosses it otherwise, where a wall used to fail the
+net. Copper placed off those maps follows the same order (#1783): the pad taps'
+via search tries the sites clear of the islands first
+(`pour_guard.barrier_via_site_filter`, a preference), and a tap whose via or
+trace enters one (`pour_guard.barrier_entered`; the part of a trace lying on
+its own pad's copper is not measured, since the fill already clears the pad
+there) is kept only when no rung finds a clear tap, which covers the #189
+via-in-pad unblock and its #535 off-pad escape, and the dogbone of the net
+rescue's #666 bare-ball escape. The smoothing shortcuts, the neck widening,
+the interleaved-row plan and the bare-ball escape's fanout rung still refuse
+copper that enters an island. Islands that hold a routed terminal stay free to cross,
+so ordinary routing over a full-board pour is unchanged. Geometry: the exact
+KiCad fill (the GUI's live board, else a refill of the source file, memoised
+with the fragility field), else the zone outlines. Nested sub-runs
+(reconciliation laps, finalize repairs) inherit the outer run's list through
+the internal `pour_barriers` kwarg. `KICAD_POUR_GUARD=0` turns the guard off;
+`KICAD_POUR_BARRIER_COST=0` keeps the report and the audit but prices nothing.
+The account is in `JSON_SUMMARY.pour_guard`:
 
 ```json
 "pour_guard": {"source": "kicad_refill", "why": "",
@@ -432,9 +445,11 @@ in `JSON_SUMMARY.pour_guard`:
                           "crossable_islands": 0, "minor_islands": 0}]}
 ```
 
-A crossable island can still be cut by a net that has no terminal in it. So
-the outermost run grades every out-of-scope zone net with a crossable island
-again, on the board it ships (the written file; the GUI's write model) against
+`blocked_islands` and `blocked_mm2` count the priced islands; the names are
+kept from when they were walls. A route can cut a priced island where it paid
+for it, and a crossable island can be cut by a net that has no terminal in it.
+So the outermost run grades every out-of-scope zone net with a priced or a
+crossable island again, on the board it ships (the written file; the GUI's write model) against
 the copper it started with. Both states are graded through fresh fill models
 (`pour_guard.audit_pour_cuts`). A net left with more disconnected pads than it
 had is named on the console (`Pour cut (#1260): ...`), in `--json-out` and the
@@ -591,7 +606,7 @@ on the corpus.
 |-------|---------|---------|
 | `layer_costs` | `[]` | Per-layer cost multipliers (1.0 = neutral), parallel to `layers`; a negative entry (`FORBIDDEN_LAYER_COST`, -1) makes that layer an obstacle that takes no track but that through-vias may span. A layer the list does not cover is 1.0 |
 | `direction_preference_cost` | `250` | Penalty for off-direction moves; layers alternate H/V starting horizontal on top (0 = off). #663 moved it to 5 on a corpus screen whose image had no KiCad, so every oracle leg was a no-op; re-screened with KiCad live (sets 1-5, 75 boards/arm, one commit), incomplete nets / real DRC were 5 → 95/58, 25 → 116/57, 50 → 117/62, 250 → 89/43, and 250 was restored (aaa60331). 25 and 50 are worse than either end, so do not split the difference without measuring. Much higher values (e.g. 5000 = 5x a move) enforce strict human-style lanes but make dense boards' short diagonal hops unroutable (sets 6-11 A/B: +104 incomplete nets). The oracle-weld and plane sub-configs never receive this parameter and run at `GridRouteConfig`'s own default, which is the same 250 |
-| `diagonal_cost` | `0` | Percent surcharge on a 45-degree step (0 = off). The router first charges a diagonal step's proximity costs per length (x1.414), then this percent of its length and proximity cost; above about 41 a diagonal costs more than the L-shaped path on the same layer, in a proximity field or out of one. The octolinear smoother prices its shortcuts the same way, offers axis-only L-elbows, and charges each corner of a span `diagonal_chamfer` mm. On the V-Light controller's 7 USB-area nets, 100 cut the diagonal share of track length from 44% to 20% and the vias from 26 to 23, for 10% more length |
+| `diagonal_cost` | `0` | Percent surcharge on a 45-degree step (0 = off). The router first charges a diagonal step's proximity costs per length (x1.414), then this percent of its length and proximity cost; above about 41 a diagonal costs more than the L-shaped path on the same layer, in a proximity field or out of one. The octolinear smoother prices its shortcuts the same way, offers axis-only L-elbows, and charges each corner of a span `diagonal_chamfer` mm. On a USB controller board's 7 USB-area nets, 100 cut the diagonal share of track length from 44% to 20% and the vias from 26 to 23, for 10% more length |
 | `diagonal_chamfer` | `0.5` | With `diagonal_cost` on: the smoother cuts each 90-degree corner with a 45-degree chamfer this far (mm) along each leg, at most half of either leg, where it clears, else with the longest shorter cut down to two track widths that clears; corners at a pad entry are cut too, when the chamfer still overlaps the pad; a 45-degree leg no longer than that chamfer pays no surcharge in the smoother. 0 = keep the corners |
 | `vertical_attraction_radius` | `1.0` | Radius for cross-layer alignment bonus (0 = off) |
 | `vertical_attraction_cost` | `0.0` | Bonus (negative cost) for vertically aligned positions (**0 = off by default**). NET-AGNOSTIC (soft-knobs C4): the per-cell layer bitmask carries no net id, so it pulls toward ANY other net's tracks on other layers; suppressed inside stub-proximity cells and BGA zones; capped so a step can never go free |
@@ -672,7 +687,7 @@ on the corpus.
 | `edge_floors` | `None` | #1678: `design_rules.EdgeFloors`, each net's edge floor under the board's `.kicad_dru`, installed engine-side by `install_design_rules`. `None` = no rule moves a floor. No CLI flag and no GUI control |
 | `board_edge_declared` | `None` | #1678: what `board_edge_clearance` was before a rule moved it, which the DRC writeback records |
 | `edge_extra_clearance` | `0.0` | #1678: what a map's edge band adds for geometry offset from the routed centreline (a diff pair's members, `net_keepouts.centerline_config`; per layer when the members' half-pitch differs by layer, #1729) |
-| `pour_barriers` | `[]` | #1260: the fill islands of out-of-scope zone nets this run could only cut, `[{net, layer, polygons, clearance}]`, installed by `pour_guard.install_pour_barriers` and stamped by `build_base_obstacle_map` as track and via keep-outs (see "Pour guard (#1260)" above). Engine-computed and inherited by nested sub-runs; no CLI flag and no GUI control (`KICAD_POUR_GUARD=0` reverts). Empty = inert |
+| `pour_barriers` | `[]` | #1260: the fill islands of out-of-scope zone nets this run could only cut, `[{net, layer, polygons, clearance}]`, installed by `pour_guard.install_pour_barriers` and priced by `build_base_obstacle_map` and the run's `track_proximity_cache` as a per-cell cost (see "Pour guard (#1260)" above). Engine-computed and inherited by nested sub-runs; no CLI flag and no GUI control (`KICAD_POUR_GUARD=0` reverts). Empty = inert |
 | `same_net_pad_clearance` | `-1.0` | #581: edge-to-edge clearance between **every placed via** and **same-net SMD pads**. `> 0` forbids via-in-pad globally (routing/tap/rescue via placement blocks same-net SMD pads at this clearance; pad-centre swap vias are declined; the #189 in-pad rescue is disabled; the sub-grid via nudge honors it; BGA under-pad escapes run dog-bone, QFN refuses via-in-pad). #962: `> 0` also keeps vias out of the net's solder-paste OPENINGS at the same clearance -- graphic and paste-only openings, and pad openings larger than their pad -- in the routing, plane-via, nudge and seal-hint paths (the fanouts keep their own via-in-pad rules). #2063: the plane step's thermal via array under an exposed pad is exempt from that one pad's keep-out, not from its paste openings or any other pad's keep-out. `-1` **and** `0` preserve pre-#581 behavior exactly (0 keeps only its legacy meaning where `route_planes` passes it explicitly into its stitching via maps). Set from `--same-net-pad-clearance` (planes/route/route_diff/fanout/repair) or auto-read from the persisted `.kicad_pro` record (`kicad_routing_tools.same_net_pad_clearance`); an active flag value is persisted so later chain steps inherit it |
 | `net_clearances` | `{}` | `{net_id: class_clearance_mm}` — per-net **net-class** clearance for KiCad's cross-class rule (see below) |
 | `net_clearance_floor` | `None` | Routing-side floor (max class clearance among the nets being routed this call); set by `set_net_clearances()` |

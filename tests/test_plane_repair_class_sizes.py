@@ -2,7 +2,7 @@
 """A pour repair lays a net's vias at the net's own size, and under
 --escalation off its track below the net's class width only as a pad entry.
 
-V-Light (Verdigris board_route): the final reconciliation's net rescue gave
+A USB-C board (Verdigris board_route): the final reconciliation's net rescue gave
 GND pads (Power class, 0.8/0.4 mm vias, 1 mm tracks) bare-ball escapes with
 0.6/0.3 mm vias, and the plane cleanup bridged a via to four pads at
 0.127 mm, an 8.3 mm narrow piece.

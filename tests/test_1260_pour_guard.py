@@ -10,31 +10,38 @@ ZONE_NET pad on the far side, the refill split the pour into two islands and
 left ZONE_NET open. Nothing in the run repairs ZONE_NET -- it is outside
 --nets, so the plane finalize excludes it by plan.
 
-The pour guard (py_router/pour_guard.py) blocks such a pour island as an
-obstacle when no routed net has a terminal inside it, so SIG fails on F.Cu.
-Two controls keep ordinary routing over pours as it was: a pour that does
-not span the route, and a pour that holds one of SIG's own pads (a track
-leaving a pad inside a pour opens a slot from a hole to the edge, which
-divides nothing).
+The pour guard (py_router/pour_guard.py) prices such a pour island when no
+routed net has a terminal inside it: every cell of the island and of its
+clearance band costs extra, so SIG goes round the island when the detour
+costs less than the crossing, and crosses it otherwise. Two controls keep
+ordinary routing over pours as it was: a pour that does not span the route,
+and a pour that holds one of SIG's own pads (a track leaving a pad inside a
+pour opens a slot from a hole to the edge, which divides nothing).
 
 The boards are written here from s-expressions, without pcbnew (the suite
 image has no KiCad). Rows:
 
-  * route.py end to end: the issue's board (one ZONE_NET pad) and the
-    two-pad variant fail SIG, and the reconciliation lap, which inherits the
-    run's barriers, fails it again rather than routing through;
+  * route.py end to end: on the issue's board, where the pour spans the
+    whole height, SIG still routes (the island is priced, not walled), and
+    on the two-pad variant the end-of-run audit names the cut ZONE_NET pour;
+  * on a pour with room to pass it, SIG goes round it, and goes straight
+    through it with KICAD_POUR_GUARD=0 (both with the plane-fragility
+    field off, so only the guard's cost decides);
   * the controls route SIG exactly as before (a straight track, and a track
     through the pour that holds J1);
-  * KICAD_POUR_GUARD=0 restores the old behaviour on the issue's board;
   * compute_pour_barriers' classification, in process: barrier / crossable
     (a routed terminal inside) / minor (one anchor, below the minimum island
     area) / no anchor, an in-scope zone net, and no net filter at all;
-  * the obstacle stamp: the island's layer only, tracks and vias, at the
+  * the cost stamp: the island's layer only, blocking nothing, out to the
     zone's own clearance when it is wider than the pair clearance;
+  * the prepare's merge adds the barrier cost to the plane-fragility cost
+    of the same cell, so a barrier edge cell costs more than with the guard
+    off, and KICAD_POUR_BARRIER_COST=0 gives the guard-off costs;
   * the pad taps, which place on maps of their own: the #535 off-pad escape
     via of the #189 via-in-pad unblock moves to a site clear of a barrier
-    rather than land in it, and still does with the via search's site filter
-    off (the tap's own refusal of copper that enters);
+    when there is one, and with the via search's site preference off, the
+    tap keeps a rung whose copper enters the barrier only as its last resort
+    and says so;
   * the barrier keep-out geometry those checks read (pour_guard), and the
     net rescue's #666 fanout-rescue escape asking it before it ships.
 
@@ -129,6 +136,8 @@ BOARDS = {
     'partial': ([(20, 6)], [(14, 1), (26, 1), (26, 12), (14, 12)]),
     # control: the pour holds J1, so SIG leaves it from a hole
     'inside': ([(20, 15)], [(2, 1), (26, 1), (26, 29), (2, 29)]),
+    # the pour spans SIG's line but leaves room above it to pass
+    'detour': ([(20, 6)], [(14, 1), (26, 1), (26, 20), (14, 20)]),
 }
 
 
@@ -148,11 +157,10 @@ def write_board(path, name):
 
 
 # ------------------------------------------------------------- end to end
-def route(tmp, name, env_extra=None):
+def route(tmp, name, env_extra=None, tag='on'):
     """Route SIG on F.Cu to a FRESH output; return (min summary, SIG tracks
     as (x1, y1, x2, y2), log)."""
     src = write_board(os.path.join(tmp, f'{name}.kicad_pcb'), name)
-    tag = 'off' if env_extra else 'on'
     out = os.path.join(tmp, f'{name}_{tag}_out.kicad_pcb')
     env = dict(os.environ)
     env.update(env_extra or {})
@@ -172,30 +180,40 @@ def route(tmp, name, env_extra=None):
     return json.loads(m[-1]), tracks, log
 
 
-def _crosses(tracks, x0, x1):
-    """Some track runs over the band x0 < x < x1."""
-    return any(max(a, c) > x0 and min(a, c) < x1 for a, _b, c, _d in tracks)
+def _crosses(tracks, x0, x1, below=None):
+    """Some track runs over the band x0 < x < x1 (and, with `below`, at
+    y < below somewhere in it)."""
+    for a, b, c, d in tracks:
+        if max(a, c) <= x0 or min(a, c) >= x1:
+            continue
+        if below is None or min(b, d) < below:
+            return True
+    return False
 
 
 def test_end_to_end(tmp):
     for name in ('full', 'twopad'):
         mins, tracks, log = route(tmp, name)
-        check(f"{name}: SIG fails on F.Cu instead of cutting ZONE_NET's pour",
-              mins.get('failed_single') == ['SIG'] and mins.get('routed') == 0,
-              f"failed_single={mins.get('failed_single')} "
-              f"routed={mins.get('routed')}")
-        check(f"{name}: no track crosses the pour", not _crosses(tracks, 14, 26),
-              str(tracks))
-        check(f"{name}: the guard said what it blocked",
+        check(f"{name}: SIG routes through the priced pour, the only way",
+              mins.get('routed') == 1 and _crosses(tracks, 14, 26),
+              f"routed={mins.get('routed')} {tracks}")
+        check(f"{name}: the guard said what it priced",
               "Pour guard (#1260): ZONE_NET pour on F.Cu is outside this "
-              "run's nets" in log)
-        check(f"{name}: the reconciliation lap retried SIG and inherited the "
-              f"barrier (it would otherwise route through)",
-              'Final reconciliation: retrying 1' in log
-              and log.count('Pour guard (#1260): ZONE_NET pour on F.Cu is') == 1)
-    mins, tracks, log = route(tmp, 'full', {'KICAD_POUR_GUARD': '0'})
-    check("KICAD_POUR_GUARD=0 restores the old route through the pour",
-          mins.get('routed') == 1 and _crosses(tracks, 14, 26)
+              "run's nets" in log and 'priced at 0.5 mm per cell' in log)
+    check("twopad: the audit names the cut pour, whose two pads the refill "
+          "separates", 'Pour cut (#1260): ZONE_NET (0 -> ' in log,
+          log[log.find('Pour cut'):][:200] or 'no Pour cut line')
+
+    # a pour with room to pass it: only the guard's cost may decide
+    nofrag = {'KICAD_PLANE_FRAGILITY_COST': '0'}
+    mins, tracks, log = route(tmp, 'detour', nofrag)
+    check("detour: SIG goes round the priced pour",
+          mins.get('routed') == 1 and not _crosses(tracks, 14, 26, below=20.5),
+          str(tracks))
+    mins, tracks, log = route(tmp, 'detour', dict(nofrag, KICAD_POUR_GUARD='0'),
+                              tag='off')
+    check("detour: KICAD_POUR_GUARD=0 restores the straight route through it",
+          mins.get('routed') == 1 and _crosses(tracks, 14, 26, below=20)
           and 'Pour guard' not in log, str(tracks))
 
     mins, tracks, log = route(tmp, 'partial')
@@ -282,6 +300,7 @@ def test_classification(tmp):
 
 def test_stamp(tmp):
     from obstacle_map import build_base_obstacle_map
+    from pour_guard import barrier_cell_cost
     from routing_config import GridCoord, GridRouteConfig
     pcb = _parsed(tmp, 'full')
     sig = _ids(pcb)['SIG']
@@ -293,26 +312,97 @@ def test_stamp(tmp):
                               via_drill=0.3, grid_step=0.1,
                               layers=['F.Cu', 'B.Cu'])
         cfg.pour_barriers = barriers
-        return build_base_obstacle_map(pcb, cfg, [sig])
+        return cfg, build_base_obstacle_map(pcb, cfg, [sig])
 
-    obs = build([{'net': 'ZONE_NET', 'layer': 'F.Cu', 'polygons': [poly],
-                  'clearance': 0.5}])
-    bare = build([])
+    cfg, obs = build([{'net': 'ZONE_NET', 'layer': 'F.Cu', 'polygons': [poly],
+                       'clearance': 0.5}])
+    _, bare = build([])
+    cost = barrier_cell_cost(cfg)
     mid = coord.to_grid(20.0, 25.0)
     near = coord.to_grid(13.5, 25.0)    # 0.5 off: inside 0.5 + 0.1, not 0.2 + 0.1
-    far = coord.to_grid(13.4, 25.0)     # 0.6 off: the keep-out's edge, open
-    check("the barrier blocks tracks inside the island on its layer",
-          obs.is_blocked(mid[0], mid[1], 0) and not bare.is_blocked(mid[0], mid[1], 0))
-    check("...and not on another layer", not obs.is_blocked(mid[0], mid[1], 1))
-    check("...and vias inside it", obs.is_via_blocked(mid[0], mid[1])
-          and not bare.is_via_blocked(mid[0], mid[1]))
-    check("the zone's own clearance (0.5) sets the keep-out, not the pair "
-          "clearance (0.2)", obs.is_blocked(near[0], near[1], 0)
-          and not obs.is_blocked(far[0], far[1], 0))
-    obs2 = build([{'net': 'ZONE_NET', 'layer': 'F.Cu', 'polygons': [poly],
-                   'clearance': None}])
+    far = coord.to_grid(13.4, 25.0)     # 0.6 off: the band's edge, free
+    check("the barrier prices the island's cells on its layer",
+          cost > 0 and obs.get_layer_proximity_cost(mid[0], mid[1], 0) == cost
+          and bare.get_layer_proximity_cost(mid[0], mid[1], 0) == 0,
+          f"{obs.get_layer_proximity_cost(mid[0], mid[1], 0)} vs {cost}")
+    check("...and not on another layer",
+          obs.get_layer_proximity_cost(mid[0], mid[1], 1) == 0)
+    check("...and blocks no track or via there",
+          not obs.is_blocked(mid[0], mid[1], 0)
+          and not obs.is_via_blocked(mid[0], mid[1]))
+    check("the zone's own clearance (0.5) sets the priced band, not the pair "
+          "clearance (0.2)",
+          obs.get_layer_proximity_cost(near[0], near[1], 0) == cost
+          and obs.get_layer_proximity_cost(far[0], far[1], 0) == 0)
+    _, obs2 = build([{'net': 'ZONE_NET', 'layer': 'F.Cu', 'polygons': [poly],
+                      'clearance': None}])
     check("with no zone clearance the pair clearance applies",
-          not obs2.is_blocked(near[0], near[1], 0))
+          obs2.get_layer_proximity_cost(near[0], near[1], 0) == 0)
+
+
+def test_stacked_on_fragility(tmp):
+    """The per-net prepare's merge, at the default per-cell maximum."""
+    import env_knobs
+    from obstacle_costs import merge_track_proximity_costs
+    from obstacle_map import build_base_obstacle_map
+    from plane_fragility import register_plane_fragility
+    from pour_guard import barrier_cell_cost, register_barrier_costs
+    from routing_config import GridCoord, GridRouteConfig
+    pcb = _parsed(tmp, 'full')
+    sig = _ids(pcb)['SIG']
+    poly = [(14, 1), (26, 1), (26, 29), (14, 29)]
+    coord = GridCoord(0.1)
+
+    def prepared(barriers):
+        cfg = GridRouteConfig(track_width=0.2, clearance=0.2, via_size=0.6,
+                              via_drill=0.3, grid_step=0.1,
+                              layers=['F.Cu', 'B.Cu'])
+        cfg.pour_barriers = barriers
+        cache = {}
+        register_plane_fragility(pcb, cfg, cache, dynamic=False)
+        register_barrier_costs(pcb, cfg, cache)
+        obs = build_base_obstacle_map(pcb, cfg, [sig])
+        obs.clear_layer_proximity()
+        merge_track_proximity_costs(obs, cache, config=cfg)
+        return cfg, obs
+
+    barrier = [{'net': 'ZONE_NET', 'layer': 'F.Cu', 'polygons': [poly],
+                'clearance': 0.5}]
+    cfg, on = prepared(barrier)
+    _, off = prepared([])
+    cost = barrier_cell_cost(cfg)
+    edge = coord.to_grid(14.1, 15.0)
+    deep = coord.to_grid(20.0, 15.0)
+    f_edge = off.get_layer_proximity_cost(edge[0], edge[1], 0)
+    check("fragility alone at the island's edge is at least the barrier cost",
+          f_edge >= cost > 0, f"{f_edge} vs {cost}")
+    check("a barrier edge cell costs the barrier cost on top of fragility",
+          on.get_layer_proximity_cost(edge[0], edge[1], 0) == f_edge + cost,
+          f"{on.get_layer_proximity_cost(edge[0], edge[1], 0)} vs "
+          f"{f_edge} + {cost}")
+    check("deep in the island, where fragility is 0, it costs the barrier "
+          "cost", off.get_layer_proximity_cost(deep[0], deep[1], 0) == 0
+          and on.get_layer_proximity_cost(deep[0], deep[1], 0) == cost)
+
+    saved = os.environ.get('KICAD_POUR_BARRIER_COST')
+    os.environ['KICAD_POUR_BARRIER_COST'] = '0'
+    env_knobs.refresh()
+    try:
+        _, zero = prepared(barrier)
+    finally:
+        if saved is None:
+            os.environ.pop('KICAD_POUR_BARRIER_COST', None)
+        else:
+            os.environ['KICAD_POUR_BARRIER_COST'] = saved
+        env_knobs.refresh()
+    g0 = coord.to_grid(12.0, 0.0)
+    g1 = coord.to_grid(28.0, 30.0)
+    diff = [(gx, gy, li) for li in (0, 1)
+            for gx in range(g0[0], g1[0] + 1) for gy in range(g0[1], g1[1] + 1)
+            if zero.get_layer_proximity_cost(gx, gy, li)
+            != off.get_layer_proximity_cost(gx, gy, li)]
+    check("KICAD_POUR_BARRIER_COST=0 gives the guard-off costs over the island "
+          "and its band", not diff, str(diff[:5]))
 
 
 def test_tap(tmp):
@@ -324,7 +414,7 @@ def test_tap(tmp):
     # just above J1, where the escape via lands with no barrier
     poly = [(3, 12), (7, 12), (7, 13.7), (3, 13.7)]
 
-    def escape(barriers):
+    def escape(barriers, want_log=False):
         pcb = _parsed(tmp, 'full')
         sig = _ids(pcb)['SIG']
         pad = pcb.footprints['J1'].pads[0]
@@ -333,17 +423,19 @@ def test_tap(tmp):
                               layers=['F.Cu', 'B.Cu'])
         cfg.same_net_pad_clearance = 0.1    # no in-pad via: the escape runs
         cfg.pour_barriers = barriers
-        with contextlib.redirect_stdout(io.StringIO()):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
             r = ser._place_shrunk_via_in_pad_impl(pad, None, cfg, pcb, sig,
                                                   GridCoord(0.05), cfg.layers)
         if r is None:
-            return None, float('inf')
-        via, stub = r[0], r[3]
-        gap = min([_point_to_polys_distance(via.x, via.y, [poly]) - via.size / 2]
-                  + [_segment_to_polys_distance(s.start_x, s.start_y, s.end_x,
-                                                s.end_y, [poly])[0] - s.width / 2
-                     for s in stub])
-        return via, gap
+            via, gap = None, float('inf')
+        else:
+            via, stub = r[0], r[3]
+            gap = min([_point_to_polys_distance(via.x, via.y, [poly]) - via.size / 2]
+                      + [_segment_to_polys_distance(s.start_x, s.start_y, s.end_x,
+                                                    s.end_y, [poly])[0] - s.width / 2
+                         for s in stub])
+        return (via, gap, out.getvalue()) if want_log else (via, gap)
 
     via, gap = escape([])
     check("control: with no barrier the escape via lands next to the island",
@@ -354,19 +446,20 @@ def test_tap(tmp):
     check("with the barrier the escape via and its stub keep the clearance "
           "from the island", via is not None and gap >= 0.2 - 1e-6,
           f"via {via and (via.x, via.y)}, {gap:.3f} mm")
-    # the two halves each on their own: the via search's site filter, and
-    # tap_pad_with_escalation's refusal of a rung whose copper still enters
-    # (the via -> pad trace, a via the edge clamp moved), which must hold
-    # even when the search offers it a site inside
+    # the via search's site preference on its own: without it the search
+    # offers a site inside, and tap_pad_with_escalation keeps that rung only
+    # because no rung finds a clear one
     import pour_guard
     real = pour_guard.barrier_via_site_filter
     pour_guard.barrier_via_site_filter = lambda *a, **k: None
     try:
-        via, gap = escape(barrier)
+        via, gap, log = escape(barrier, want_log=True)
     finally:
         pour_guard.barrier_via_site_filter = real
-    check("with no site filter, the tap still refuses a rung whose copper "
-          "enters the barrier", via is None or gap >= 0.2 - 1e-6,
+    check("with no site preference, the tap keeps a rung whose copper enters "
+          "the barrier as its last resort, and says so",
+          via is not None and gap < 0.2
+          and 'so its copper cuts it (#1260)' in log,
           f"via {via and (via.x, via.y)}, {gap:.3f} mm")
 
 
@@ -518,8 +611,10 @@ def main():
         else:
             print("in process: classification")
             test_classification(tmp)
-            print("in process: obstacle stamp")
+            print("in process: cost stamp")
             test_stamp(tmp)
+            print("in process: the barrier cost on top of plane fragility")
+            test_stacked_on_fragility(tmp)
             print("in process: pad taps")
             test_tap(tmp)
             print("in process: barrier keep-out geometry")

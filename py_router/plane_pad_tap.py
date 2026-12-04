@@ -1479,25 +1479,24 @@ def try_tap_pad(
     # A net-filtered keep-out that forbids the net's vias (net_keepouts): this
     # search places on maps of its own, which the per-route region stamp never
     # reaches, so skip the sites inside such a region and go on to the next
-    # one. The pour islands this run must not cut (#1260) likewise.
-    # tap_pad_with_escalation still audits the result, which also covers
-    # the via -> pad trace and the edge clamp's move.
+    # one. tap_pad_with_escalation still audits the result, which also
+    # covers the via -> pad trace and the edge clamp's move.
     from net_keepouts import via_site_filter
     from pour_guard import barrier_via_site_filter
     _site_oks = [f for f in (via_site_filter(pcb_data, net_id, via_size),
-                             barrier_via_site_filter(config, pcb_data, via_size),
                              zone_filter) if f is not None]
     if _site_oks:
         def zone_filter(x, y):
             return all(ok(x, y) for ok in _site_oks)
 
-    ghost_pref = None
-    if corridor_ghosts is not None:
-        # #517 arm 2: soft preference for via sites OUTSIDE vacated ripped
-        # corridors (never excludes -- find_via_position's contract).
+    # find_via_position ranks only two groups, so sites clear of the pour
+    # barriers (#1260) take the preference when the run has any; else sites
+    # outside the ripped corridors (#517).
+    site_pref = barrier_via_site_filter(config, pcb_data, via_size)
+    if site_pref is None and corridor_ghosts is not None:
         _gx_ids = ghost_exclude_ids
 
-        def ghost_pref(x, y):
+        def site_pref(x, y):
             return corridor_ghosts.via_site_clear(x, y, via_size,
                                                   exclude_net_ids=_gx_ids)
 
@@ -1512,7 +1511,7 @@ def try_tap_pad(
         failed_route_positions=failed_positions,
         pending_pads=pending_pads,
         position_filter=zone_filter,
-        position_preference=ghost_pref,
+        position_preference=site_pref,
     )
     if via_pos is None:
         # No via site anywhere in the search radius. Before giving up, try
@@ -1690,7 +1689,10 @@ def tap_pad_with_escalation(
     """
     last_failure = TapResult(success=False)
     ko_refused: List[Dict] = []     # the last rung a net keep-out refused
-    barrier_refused: Optional[str] = None
+    # #1260: (barrier net, result, its clearance note) of the first rung
+    # whose tap passed every other check but enters a pour barrier, kept for
+    # when no rung finds a tap clear of every barrier
+    cutting = None
     hole_refused = ''               # #1853: the last rung a hole rule refused
     if try_default:
         result = try_tap_pad(
@@ -1706,16 +1708,19 @@ def tap_pad_with_escalation(
             if _ko:
                 ko_refused, result = _ko, TapResult(success=False)
         if result.success:
-            _cut = _tap_cuts_barrier(config, pcb_data, net_id, result, pad)
-            if _cut:
-                barrier_refused, result = _cut, TapResult(success=False)
-        if result.success:
             _hole = _tap_breaks_hole_rule(config, pcb_data, net_id, result)
             if _hole:
                 hole_refused, result = _hole, TapResult(success=False)
         if result.success:
             result.params_label = 'default'
             result.clearance_used = config.clearance
+            _cut = _tap_cuts_barrier(config, pcb_data, net_id, result, pad)
+            if _cut:
+                if cutting is None:
+                    cutting = (_cut, result, lambda: note_clearance_used(
+                        pcb_data, config.clearance))
+                result = TapResult(success=False)
+        if result.success:
             note_clearance_used(pcb_data, config.clearance)
             return result
         last_failure = result
@@ -1779,32 +1784,42 @@ def tap_pad_with_escalation(
                 if _ko:
                     ko_refused, result = _ko, TapResult(success=False)
             if result.success:
-                _cut = _tap_cuts_barrier(fine_config, pcb_data, net_id, result,
-                                         pad)
-                if _cut:
-                    barrier_refused, result = _cut, TapResult(success=False)
-            if result.success:
                 _hole = _tap_breaks_hole_rule(fine_config, pcb_data, net_id, result)
                 if _hole:
                     hole_refused, result = _hole, TapResult(success=False)
             if result.success:
                 result.params_label = 'fine'
                 result.clearance_used = fine_config.clearance
-                note_clearance_used(pcb_data, fine_config.clearance,
-                                    net_id=getattr(pad, 'net_id', None),
-                                    requested=config.clearance,
-                                    site='fine-pitch plane tap')
+
+                def _note(c=fine_config.clearance):
+                    note_clearance_used(pcb_data, c,
+                                        net_id=getattr(pad, 'net_id', None),
+                                        requested=config.clearance,
+                                        site='fine-pitch plane tap')
+                _cut = _tap_cuts_barrier(fine_config, pcb_data, net_id, result,
+                                         pad)
+                if _cut:
+                    if cutting is None:
+                        cutting = (_cut, result, _note)
+                    result = TapResult(success=False)
+            if result.success:
+                _note()
                 return result
             last_failure = result
 
+    if cutting is not None:
+        # #1260: a barrier island is priced, not walled. No rung found a tap
+        # clear of every barrier, so the first one that enters one is kept.
+        _net, result, _note = cutting
+        print(f"    tap of {pad.component_ref}.{pad.pad_number}: no tap keeps "
+              f"clear of the {_net} pour, so its copper cuts it (#1260)")
+        _note()
+        return result
     if ko_refused:
         print(f"    tap of {pad.component_ref}.{pad.pad_number} refused: its copper "
               f"is inside net keep-out(s) " + '; '.join(
                   f"{r['region']}: {r['net']} ({r['tracks']} track(s), {r['vias']} via(s))"
                   for r in ko_refused))
-    if barrier_refused:
-        print(f"    tap of {pad.component_ref}.{pad.pad_number} refused: its copper "
-              f"would cut the {barrier_refused} pour (#1260)")
     if hole_refused:
         print(f"    tap of {pad.component_ref}.{pad.pad_number} refused: {hole_refused}")
     # Return the last failure so a rip-up caller sees its via_blocked /

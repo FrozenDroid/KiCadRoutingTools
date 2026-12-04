@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The smoothing shortcut keeps out of pour barrier islands (#1260).
 
-The router stamps a barrier island (a pour of a zone net outside the run
-that only this run could cut) as a hard obstacle and detours round it. The
+The router prices a barrier island (a pour of a zone net outside the run
+that only this run could cut) and detours round it when it can. The
 octolinear smoothing pass checked foreign copper, holes, the edge and rule
 areas, but not the barriers, so its shortcut could lay the track straight
 back across the island.

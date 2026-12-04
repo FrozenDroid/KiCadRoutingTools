@@ -3005,17 +3005,22 @@ def _per_net_via_config(config: GridRouteConfig, pcb_data, net_id: int) -> GridR
     """#530 decision 4: the config this net is searched and emitted with --
     its own via geometry (config.net_via_sizes) and the obstacle map's
     via-legality rung for that geometry (obstacle_cache.rung_for_net). The
-    run config is returned untouched for a net at the run's via."""
+    run config is returned untouched for a net at the run's via. A config
+    this already made (run_via set) is accepted too: the rung is looked up
+    at the run's via, because via_rungs leaves out the config's own via."""
     sizes = getattr(config, 'net_via_sizes', None)
     if not sizes or net_id not in sizes:
         return config
     try:
         from obstacle_cache import rung_for_net
         d, h = sizes[net_id]
+        run_via = (getattr(config, 'run_via', None)
+                   or (config.via_size, config.via_drill))
+        at_run = replace(config, via_size=float(run_via[0]),
+                         via_drill=float(run_via[1]))
         return replace(config, via_size=float(d), via_drill=float(h),
-                       via_rung=rung_for_net(config, pcb_data, net_id),
-                       run_via=(getattr(config, 'run_via', None)
-                                or (config.via_size, config.via_drill)))
+                       via_rung=rung_for_net(at_run, pcb_data, net_id),
+                       run_via=run_via)
     except Exception:                                          # noqa: BLE001
         return config
 
@@ -5940,12 +5945,15 @@ def _draw_at_own_via(vias, pcb_data, net_id: int, config, obstacles) -> None:
     the net's OWN via (config.net_via_sizes) wherever that is legal at the
     net's own via-legality rung.
 
-    A multipoint net is SEARCHED at the run's via, so its paths -- and
-    whether it completes -- are what they would be with no class via; only
-    the vias change. A via whose cell is legal for the class via is drawn at
-    it; the rest keep the run's via and are disclosed as a descent in the
+    Outside ``--escalation off`` a multipoint net is SEARCHED at the run's
+    via (_multipoint_search_config), so its paths -- and whether it
+    completes -- are what they would be with no class via; only the vias
+    change. A via whose cell is legal for the class via is drawn at it; the
+    rest keep the run's via and are disclosed as a descent in the
     design_rules ledger. A via another mechanism already sized (an in-pad or
-    rung-1 shrink) keeps its size."""
+    rung-1 shrink) keeps its size. Under ``--escalation off`` the net was
+    searched at its own via, so its vias are already that size and this
+    changes nothing."""
     sizes = getattr(config, 'net_via_sizes', None) or {}
     own = sizes.get(net_id)
     if not own or not vias:
@@ -5978,6 +5986,19 @@ def _draw_at_own_via(vias, pcb_data, net_id: int, config, obstacles) -> None:
                        'multipoint via kept at the run size', count=kept)
 
 
+def _multipoint_search_config(config: GridRouteConfig, pcb_data,
+                               net_id: int) -> GridRouteConfig:
+    """The config a multipoint net is searched with. Under ``--escalation
+    off`` the run promised the board's rules, so a via below the net's class
+    via is a violation rather than a descent: the net is searched at its own
+    via and that via's legality rung. Otherwise it is searched at the run's
+    via, and _draw_at_own_via enlarges each via where the class via fits."""
+    from fab_tiers import rules_are_promised
+    if rules_are_promised():
+        return _per_net_via_config(config, pcb_data, net_id)
+    return config
+
+
 def route_multipoint_main(pcb_data: PCBData, net_id: int, config: GridRouteConfig,
                           obstacles: 'GridObstacleMap', *args, **kwargs) -> Optional[dict]:
     """Phase 1 of multi-point routing; see `_route_multipoint_main_impl`.
@@ -5992,7 +6013,9 @@ def route_multipoint_main(pcb_data: PCBData, net_id: int, config: GridRouteConfi
         # #2020: a pour of this net no copper touches gets one tap first
         with _bare_pour_taps(pcb_data, net_id, cfg, obstacles) as taps:
             res = _route_multipoint_main_impl(
-                pcb_data, net_id, cfg, obstacles, *args, **kwargs)
+                pcb_data, net_id,
+                _multipoint_search_config(cfg, pcb_data, net_id), obstacles,
+                *args, **kwargs)
         return _with_tap_copper(res, taps)
 
 
@@ -6968,7 +6991,10 @@ def route_multipoint_taps(
             # be lifted a second time.
             work = obstacles if free_vias is not None else obstacles.clone()
             result = _route_multipoint_taps_impl(
-                pcb_data, net_id, config_for_nets(pcb_data, (net_id,), config),
+                pcb_data, net_id,
+                _multipoint_search_config(
+                    config_for_nets(pcb_data, (net_id,), config),
+                    pcb_data, net_id),
                 work, main_result,
                 global_offset, global_total, global_failed, ring_cells, ring_rungs)
             return result
@@ -8429,9 +8455,12 @@ def _neck_zone_exact_fits(seg, pcb_data, net_id: int, config) -> bool:
 
     It returns False -- the grid's verdict stands -- wherever the routing map
     holds something these measures do not model within reach: the board
-    edge, a drill hole with no copper ring around it, a keep-out, a pour
-    barrier, a BGA zone, a filled copper graphic; on a net with a pair-exact
-    rule (#1293/#1295); and with no board to measure against."""
+    edge, a drill hole with no copper ring around it, a keep-out, a BGA
+    zone, a filled copper graphic; on a net with a pair-exact rule
+    (#1293/#1295); and with no board to measure against. It also returns
+    False near a pour barrier island (#1260), whose cost the map holds and
+    these measures do not charge: a widening there keeps the grid's
+    verdict."""
     if (pcb_data is None or getattr(pcb_data, 'board_info', None) is None
             or not hasattr(pcb_data, 'segments') or not hasattr(pcb_data, 'vias')
             or not hasattr(pcb_data, 'pads_by_net')):
