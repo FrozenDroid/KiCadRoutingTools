@@ -8,8 +8,9 @@ class via fits; a via where it does not fit ships at the run's size as a
 disclosed descent. Under --escalation off that descent is a broken promise
 ("via copper shipped under size"), so both phases search at the net's own
 via and rung, as the two-pad path does. This checks the config each phase's
-search receives, under both policies, on the harness's synthetic board with
-net P2 in a class whose via (0.8 / 0.4) is larger than the run's (0.6 / 0.3).
+search receives, a Phase 1 retry handed the first search's config included,
+under both policies, on the harness's synthetic board with net P2 in a class
+whose via (0.8 / 0.4) is larger than the run's (0.6 / 0.3).
 
 Needs grid_router 0.22.0+ (SKIPs otherwise).
 """
@@ -85,7 +86,14 @@ def main():
             ser.route_multipoint_main(pcb, P, cfg, grid_router.GridObstacleMap(2), [])
             ser.route_multipoint_taps(pcb, P, cfg, grid_router.GridObstacleMap(2),
                                       {'new_segments': [], 'new_vias': []})
-            for phase in ('main', 'taps'):
+            # the Phase 1 retries call route_multipoint_main again with the
+            # config the first search had
+            seen['retry'] = None
+            _first = seen['main']
+            ser.route_multipoint_main(pcb, P, ser._multipoint_search_config(cfg, pcb, P),
+                                      grid_router.GridObstacleMap(2), [])
+            seen['retry'], seen['main'] = seen['main'], _first
+            for phase in ('main', 'taps', 'retry'):
                 got = seen.get(phase)
                 check(f'--escalation {policy}: the {phase} search uses via {want}',
                       got is not None and got[:2] == want, str(got))

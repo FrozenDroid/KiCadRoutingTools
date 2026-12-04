@@ -3005,17 +3005,22 @@ def _per_net_via_config(config: GridRouteConfig, pcb_data, net_id: int) -> GridR
     """#530 decision 4: the config this net is searched and emitted with --
     its own via geometry (config.net_via_sizes) and the obstacle map's
     via-legality rung for that geometry (obstacle_cache.rung_for_net). The
-    run config is returned untouched for a net at the run's via."""
+    run config is returned untouched for a net at the run's via. A config
+    this already made (run_via set) is accepted too: the rung is looked up
+    at the run's via, because via_rungs leaves out the config's own via."""
     sizes = getattr(config, 'net_via_sizes', None)
     if not sizes or net_id not in sizes:
         return config
     try:
         from obstacle_cache import rung_for_net
         d, h = sizes[net_id]
+        run_via = (getattr(config, 'run_via', None)
+                   or (config.via_size, config.via_drill))
+        at_run = replace(config, via_size=float(run_via[0]),
+                         via_drill=float(run_via[1]))
         return replace(config, via_size=float(d), via_drill=float(h),
-                       via_rung=rung_for_net(config, pcb_data, net_id),
-                       run_via=(getattr(config, 'run_via', None)
-                                or (config.via_size, config.via_drill)))
+                       via_rung=rung_for_net(at_run, pcb_data, net_id),
+                       run_via=run_via)
     except Exception:                                          # noqa: BLE001
         return config
 
@@ -5986,9 +5991,8 @@ def _multipoint_search_config(config: GridRouteConfig, pcb_data,
     """The config a multipoint net is searched with. Under ``--escalation
     off`` the run promised the board's rules, so a via below the net's class
     via is a violation rather than a descent: the net is searched at its own
-    via and rung, as a two-pad net always is (_per_net_via_config).
-    Otherwise it is searched at the run's via, and _draw_at_own_via enlarges
-    each via where the class via fits."""
+    via and that via's legality rung. Otherwise it is searched at the run's
+    via, and _draw_at_own_via enlarges each via where the class via fits."""
     from fab_tiers import rules_are_promised
     if rules_are_promised():
         return _per_net_via_config(config, pcb_data, net_id)
