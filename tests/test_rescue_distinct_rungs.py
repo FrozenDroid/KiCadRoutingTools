@@ -1,17 +1,10 @@
 """The rescue searches each rung geometry once.
 
-Under --escalation off the clearance ladder holds the run's own clearance and
-width, so its one rung equalled rung 0 field for field, and _attempt_edge
-searched every gap twice on the same cached map. The route is deterministic,
-so the second search could only fail where the first failed. On the ColdFire
-board (0.1 mm grid) the repeat cost 0.1-1.5 s per gap in each of the three
-rescue passes.
-
-  * a plain net under off: no two rungs are equal (FAILS on 1ea7b5ca: two
-    equal rungs), and the one left is rung 0, at the fine grid;
-  * a 2.5 mm power net under off: rung 1 is stamped at the net's own width,
-    so it differs from rung 0 and both stay;
-  * under fab: no two rungs are equal, so the dedupe drops none.
+  * a plain net under --escalation off gets no two equal rungs, and the one
+    left is rung 0, at the fine grid;
+  * a 2.5 mm power net under off keeps rung 1, which is stamped at the net's
+    own width;
+  * under fab no two rungs are equal, so the dedupe drops none.
 """
 import os
 import sys
