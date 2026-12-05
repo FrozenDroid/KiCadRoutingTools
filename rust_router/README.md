@@ -273,7 +273,7 @@ as rung 0.
 - `build_attraction_field(attraction_radius, attraction_bonus)`: precompute that bonus per layer so the lookup is O(1) (boards of up to 8 layers)
 
 **Copies and statistics**
-- `clone()`, `clone_fresh()` (a copy without the source/target cells), `shrink_to_fit()`
+- `clone()`, `clone_fresh()` (a copy without the source/target cells), `shrink_to_fit()`. A copy shares the reference counts' tiles with its source. The first of the two to change a count in a shared tile copies that tile
 - `get_stats()`: (blocked cells, blocked vias, stub-proximity cells, layer-proximity cells, cross-layer cells, source/target cells, free vias, via-rung cells)
 - `get_static_stats()`: (static cells, static vias); `dynamic_refcount_stats()`: (distinct cells, cells counted >= 2, highest count, distinct vias, vias counted >= 2)
 
@@ -434,6 +434,7 @@ src/
 ├── lib.rs                # module registration, identify_blocking_obstacles, the mimalloc allocator
 ├── types.rs              # state keys, open-set entries, DIRECTIONS, costs, search sinks, RouteStats
 ├── obstacle_map.rs       # GridObstacleMap
+├── cow_counts.rs         # the obstacle map's cell counts, in tiles that clones share
 ├── router.rs             # GridRouter: the grid A* (one GridSearch core, tiled NodeStore)
 ├── dubins.rs             # Dubins path length, the PoseRouter heuristic
 ├── pose_router.rs        # PoseRouter: orientation-aware A* for diff-pair centerlines
@@ -444,7 +445,7 @@ src/
 
 ### Key Components
 
-- **GridObstacleMap**: reference-counted FxHashMaps (cells per layer, vias, one per via rung) are the truth; a per-layer bitmap caches "count above zero" for the hot `is_blocked` test, and permanent geometry is held only in static bitmaps
+- **GridObstacleMap**: reference counts (cells per layer, vias, one per via rung) are the truth, each held in 64 x 64-cell tiles of 4096 counts that a clone shares with its source until one of them changes a count in the tile (`CowCounts`); a per-layer bitmap caches "count above zero" for the hot `is_blocked` test, and permanent geometry is held only in static bitmaps
 - **GridRouter**: one `GridSearch` core behind both entry points (`route_multi` collects stats, `route_with_frontier` collects the frontier); a binary heap, and nodes in a tiled store (64 x 64-cell tiles, 12 bytes a node, the closed flag in the parent index's top bit)
 - **PoseRouter**: one `pose_search` core behind `route_pose` / `route_pose_with_frontier`, each pose's state in one FxHashMap entry
 - **DubinsCalculator**: Computes shortest Dubins path length (LSL, RSR, LSR, RSL, RLR, LRL)
@@ -455,6 +456,16 @@ src/
 - **Placement kernels**: the trees and gap trees keep the Python's float expressions in order; the crossing and pad-hit kernels skip pairs whose boxes cannot meet; the congestion kernels sum a move's change over the cells it reaches, so their totals can differ from a whole-window Python sum in the last bits
 
 ## Version History
+
+### 0.25.1 (2026-12-05)
+- **A clone shares its obstacle counts with its source** (`cow_counts.rs`):
+  the reference counts of blocked cells, vias and via rungs are held in
+  64 x 64-cell tiles, each an array of 4096 counts behind a shared
+  pointer. `clone()` and `clone_fresh()` copy only the tile table, and the
+  first of the two maps to change a count in a shared tile copies that
+  tile. `clone_fresh()` runs once per routed net and per rescue attempt,
+  and copied about 2.3 million counts each time on a 160-part board at a
+  0.1 mm grid. Routing results are unchanged.
 
 ### 0.25.0 (2026-11-29)
 - **`GridRouter` takes `diagonal_cost`** (`router.rs`), a percent surcharge
