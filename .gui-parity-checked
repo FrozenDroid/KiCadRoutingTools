@@ -1,3 +1,17 @@
+24233a346632b55f896c6fea602b482220bd5b17 2026-12-05 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Gate record for the FrozenDroid fork release v0.24.2+verdigris.7 (a CLI build for
+Verdigris), a hand audit of the range c732bf68..24233a34: two change commits
+and their merges. 424ff28e changes rust_router/ only: a map clone shares its
+obstacle counts with its source (crate 0.25.1). b3663cb2 changes
+py_router/plane_fragility.py: a plane's fragility rows are refreshed only in
+the window that changed, and discs are carved with array operations; only
+private helpers change signature. Routing results are unchanged.
+(A) Flags and results data: no new CLI flag, batch_route kwarg, results-data
+  key or environment knob. plane_fragility.py is engine code that both
+  fronts call through batch_route.
+(B) GATES: tests/gui_parity test_engine_kwarg_parity and
+  test_manifest_plan_parity pass with the range.
+
 c732bf680411551730e0799094bb4f269e7b7da7 2026-12-04 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
 Gate record for the FrozenDroid fork release v0.24.2+verdigris.6 (a CLI build for
 Verdigris), a hand audit of the range 5daaffc0..c732bf68: two commits.
