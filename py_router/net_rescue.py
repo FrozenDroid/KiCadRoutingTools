@@ -654,7 +654,32 @@ def _rescue_rungs(config, fine_grid, pcb_data, net_id):
                                     power_net_widths=power_widths,
                                     via_size=v_dia, via_drill=v_drill,
                                     max_iterations=max_iters))
-    return [_bound_rung_margin(r, net_id, config.grid_step) for r in rungs]
+    return _distinct_rungs(
+        [_bound_rung_margin(r, net_id, config.grid_step) for r in rungs])
+
+
+def _distinct_rungs(rungs):
+    """`rungs` without a rung equal to an earlier one, in order.
+
+    Under `--escalation off` the clearance ladder holds the run's own
+    clearance and width, so its one rung equals rung 0 field for field. The
+    route is deterministic, and _attempt_edge searches an equal rung on the
+    same cached map, so the repeat can only fail where rung 0 failed. On the
+    ColdFire board each repeat cost 0.1-1.5 s per gap and pass. A pair that
+    cannot be compared counts as distinct."""
+    kept = []
+    for r in rungs:
+        dup = False
+        for k in kept:
+            try:
+                dup = bool(r == k)
+            except Exception:                                  # noqa: BLE001
+                dup = False
+            if dup:
+                break
+        if not dup:
+            kept.append(r)
+    return kept
 
 
 def _bound_rung_margin(cfg, net_id, run_grid):
