@@ -249,10 +249,23 @@ def _erode_depth(mask: np.ndarray, depth: int) -> np.ndarray:
     return dist
 
 
+def _cost_rows(li, gx0, gy0, jj, ii, dist, depth, cell_cost, scale=1.0):
+    """[layer, gx, gy, cost] rows of a pour's raster cells (jj, ii) at
+    erosion distances `dist`."""
+    frag = 1.0 - (dist.astype(np.float64) - 1) / depth  # 1 at edge -> ~0 deep
+    costs = np.maximum(1, (frag * cell_cost * scale).astype(np.int32))
+    return np.column_stack([
+        np.full(len(jj), li, dtype=np.int32),
+        (ii + gx0).astype(np.int32),
+        (jj + gy0).astype(np.int32),
+        costs,
+    ])
+
+
 class _PourState:
     """Live raster of one filled pour island (dynamic mode)."""
     __slots__ = ('li', 'layer', 'net_id', 'net_name', 'gx0', 'gy0', 'W', 'H',
-                 'orig', 'mask', 'dist', 'rows')
+                 'orig', 'mask', 'dist', 'rows', 'row_start')
 
     def __init__(self, li, layer, net_id, gx0, gy0, mask, dist, rows,
                  net_name=None):
@@ -264,6 +277,8 @@ class _PourState:
         self.mask = mask.copy()     # fill minus in-run foreign copper
         self.dist = dist
         self.rows = rows
+        self.row_start = None       # row_start[j]: index in rows of grid row
+                                    # j's first row; set by the first refresh
 
 
 class FragilityField:
@@ -294,15 +309,32 @@ class FragilityField:
             cls._disc_cache[r] = d
         return d
 
-    def _stamp_disc(self, m, j, i, r):
-        """OR a False-disc of cell-radius r into bool window m at (j, i)."""
-        H, W = m.shape
-        j0, j1 = max(0, j - r), min(H, j + r + 1)
-        i0, i1 = max(0, i - r), min(W, i + r + 1)
-        if j0 >= j1 or i0 >= i1:
+    def _clear_discs(self, win, cj, ci, r):
+        """Clear the cells of window `win` within `r` cells of any centre
+        (cj, ci), given in window cells and possibly outside it."""
+        H, W = win.shape
+        inside = (cj >= -r) & (cj < H + r) & (ci >= -r) & (ci < W + r)
+        if not inside.any():
             return
-        d = self._disc(r)
-        m[j0:j1, i0:i1] &= ~d[j0 - (j - r):j1 - (j - r), i0 - (i - r):i1 - (i - r)]
+
+        centres = np.zeros((H + 2 * r, W + 2 * r), dtype=bool)
+        centres[cj[inside] + r, ci[inside] + r] = True
+        # run[y, k]: centres in padded row y, columns [0, k)
+        run = np.zeros((H + 2 * r, W + 2 * r + 1), dtype=np.int32)
+        np.cumsum(centres, axis=1, out=run[:, 1:])
+
+        # halves[a] = h: disc row a spans disc columns [r - h, r + h]
+        halves = (self._disc(r).sum(axis=1) - 1) // 2
+        covered = np.zeros((H, W), dtype=bool)
+        for h in np.unique(halves).tolist():
+            # near[y, i]: a centre in padded row y, columns
+            # [i + r - h, i + r + h]
+            near = (run[:, r + h + 1:r + h + 1 + W]
+                    - run[:, r - h:r - h + W]) > 0
+            # disc row a covers window row j from padded centre row j - a + 2r
+            for a in np.flatnonzero(halves == h).tolist():
+                covered |= near[2 * r - a:2 * r - a + H]
+        win &= ~covered
 
     def _carve_window(self, st, pcb_data, wj0, wj1, wi0, wi1):
         """Rebuild st.mask in the window from orig minus ALL foreign copper
@@ -314,6 +346,10 @@ class FragilityField:
         wx0, wy0 = self.coord.to_float(st.gx0 + wi0, st.gy0 + wj0)
         wx1, wy1 = self.coord.to_float(st.gx0 + wi1, st.gy0 + wj1)
         marg = self.carve_r_mm + 1.0
+
+        # a segment is carved as discs at n + 1 evenly spaced points from
+        # start to end, n = its length in grid steps
+        sx, sy, dx, dy, seg_n, seg_r = [], [], [], [], [], []
         for s in pcb_data.segments:
             if s.net_id == st.net_id or s.layer != st.layer:
                 continue
@@ -322,41 +358,79 @@ class FragilityField:
                max(s.start_y, s.end_y) < wy0 - marg or \
                min(s.start_y, s.end_y) > wy1 + marg:
                 continue
-            r = max(1, int(round((s.width / 2.0 + self.carve_r_mm) / step)))
-            n = max(1, int(math.hypot(s.end_x - s.start_x,
-                                      s.end_y - s.start_y) / step))
-            for t in range(n + 1):
-                x = s.start_x + (s.end_x - s.start_x) * t / n
-                y = s.start_y + (s.end_y - s.start_y) * t / n
-                gi, gj = self.coord.to_grid(x, y)
-                self._stamp_disc(win, gj - st.gy0 - wj0, gi - st.gx0 - wi0, r)
+            sx.append(s.start_x)
+            sy.append(s.start_y)
+            dx.append(s.end_x - s.start_x)
+            dy.append(s.end_y - s.start_y)
+            seg_r.append(max(1, int(round((s.width / 2.0 + self.carve_r_mm)
+                                          / step))))
+            seg_n.append(max(1, int(math.hypot(dx[-1], dy[-1]) / step)))
+
+        via_x, via_y, via_r = [], [], []
         for v in pcb_data.vias:
             if v.net_id == st.net_id:
                 continue
             if not (wx0 - marg <= v.x <= wx1 + marg and
                     wy0 - marg <= v.y <= wy1 + marg):
                 continue
-            r = max(1, int(round((v.size / 2.0 + self.carve_r_mm) / step)))
-            gi, gj = self.coord.to_grid(v.x, v.y)
-            self._stamp_disc(win, gj - st.gy0 - wj0, gi - st.gx0 - wi0, r)
+            via_x.append(v.x)
+            via_y.append(v.y)
+            via_r.append(max(1, int(round((v.size / 2.0 + self.carve_r_mm)
+                                          / step))))
+
+        if seg_n:
+            counts = np.asarray(seg_n, dtype=np.int64) + 1
+            seg = np.repeat(np.arange(len(seg_n)), counts)
+            first = np.cumsum(counts) - counts
+            t = (np.arange(int(counts.sum())) - first[seg]).astype(np.float64)
+            n = np.asarray(seg_n, dtype=np.float64)[seg]
+            px = np.asarray(sx, dtype=np.float64)[seg] \
+                + np.asarray(dx, dtype=np.float64)[seg] * t / n
+            py = np.asarray(sy, dtype=np.float64)[seg] \
+                + np.asarray(dy, dtype=np.float64)[seg] * t / n
+            pr = np.asarray(seg_r, dtype=np.int64)[seg]
+        else:
+            px = py = np.empty(0, dtype=np.float64)
+            pr = np.empty(0, dtype=np.int64)
+        px = np.concatenate([px, np.asarray(via_x, dtype=np.float64)])
+        py = np.concatenate([py, np.asarray(via_y, dtype=np.float64)])
+        pr = np.concatenate([pr, np.asarray(via_r, dtype=np.int64)])
+
+        inv = self.coord.inv_step
+        cj = np.rint(py * inv).astype(np.int64) - st.gy0 - wj0
+        ci = np.rint(px * inv).astype(np.int64) - st.gx0 - wi0
+        for r in np.unique(pr):
+            sel = pr == r
+            self._clear_discs(win, cj[sel], ci[sel], int(r))
         st.mask[wj0:wj1, wi0:wi1] = win
 
-    def _regen_rows(self, st):
-        emitted = st.mask & (st.dist > 0)
-        if not emitted.any():
-            st.rows = None
-            return
-        jj, ii = np.nonzero(emitted)
-        frag = 1.0 - (st.dist[jj, ii].astype(np.float64) - 1) / self.depth
-        costs = np.maximum(1, (frag * self.cell_cost
-                                * fragility_layer_scale(
-                                    st.layer, st.net_name)).astype(np.int32))
-        st.rows = np.column_stack([
-            np.full(len(jj), st.li, dtype=np.int32),
-            (ii + st.gx0).astype(np.int32),
-            (jj + st.gy0).astype(np.int32),
-            costs,
-        ])
+    def _regen_rows(self, st, j0, j1):
+        """Rebuild st.rows of the pour's grid rows [j0, j1), or of all of
+        them on its first refresh, in np.nonzero order, and st.row_start."""
+        old = st.rows
+        if st.row_start is None:
+            # registration computes frag * (cost * scale), a refresh
+            # (frag * cost) * scale, which can truncate one unit apart
+            j0, j1 = 0, st.H
+            old = None
+            st.row_start = np.zeros(st.H + 1, dtype=np.int64)
+        if old is None:
+            old = np.empty((0, 4), dtype=np.int32)
+
+        jj, ii = np.nonzero(st.mask[j0:j1] & (st.dist[j0:j1] > 0))
+        jj += j0
+        band = _cost_rows(st.li, st.gx0, st.gy0, jj, ii, st.dist[jj, ii],
+                          self.depth, self.cell_cost,
+                          fragility_layer_scale(st.layer, st.net_name))
+
+        a, b = int(st.row_start[j0]), int(st.row_start[j1])
+        rows = np.concatenate([old[:a], band, old[b:]])
+        row_start = st.row_start.copy()
+        row_start[j0 + 1:j1 + 1] = a + np.cumsum(
+            np.bincount(jj - j0, minlength=j1 - j0))
+        row_start[j1 + 1:] += len(band) - (b - a)
+        st.row_start = row_start
+        st.rows = rows if len(rows) else None
 
     def refresh(self, pcb_data, segments, vias):
         """Copper changed (commit, rip, or restore): re-carve + re-erode the
@@ -408,7 +482,9 @@ class FragilityField:
             dist = _erode_depth(st.mask[cj0:cj1, ci0:ci1], self.depth)
             st.dist[wj0:wj1, wi0:wi1] = dist[wj0 - cj0:wj1 - cj0,
                                              wi0 - ci0:wi1 - ci0]
-            self._regen_rows(st)
+            # the carve rewrote the mask of rows [cj0, cj1), the erosion the
+            # distances of rows [wj0, wj1) inside them
+            self._regen_rows(st, cj0, cj1)
             changed.add(st.net_id)
         if changed:
             self.publish(changed)
@@ -677,19 +753,12 @@ def _compute_cells_and_states(pcb_data: PCBData, config: GridRouteConfig,
         if not emitted.any():
             continue
         jj, ii = np.nonzero(emitted)
-        frag = 1.0 - (dist[jj, ii].astype(np.float64) - 1) / depth  # 1 at edge -> ~0 deep
         _zname = getattr(pcb_data.nets.get(znet), 'name', None)
         _lscale = fragility_layer_scale(zlayer, _zname)
         if _lscale <= 0:
             continue  # freely-carvable pour: no fragility rows, no state
-        cell_cost = config.cell_cost(cost_mm) * _lscale
-        costs = np.maximum(1, (frag * cell_cost).astype(np.int32))
-        zone_rows = np.column_stack([
-            np.full(len(jj), li, dtype=np.int32),
-            (ii + gx0).astype(np.int32),
-            (jj + gy0).astype(np.int32),
-            costs,
-        ])
+        zone_rows = _cost_rows(li, gx0, gy0, jj, ii, dist[jj, ii], depth,
+                               config.cell_cost(cost_mm) * _lscale)
         rows.append(zone_rows)
         rows_by_net.setdefault(znet, []).append(zone_rows)
         if want_states:
