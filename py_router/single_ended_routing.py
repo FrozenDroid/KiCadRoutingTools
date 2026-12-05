@@ -4356,6 +4356,19 @@ def _net_pads_near(pcb_data, net_id, cells, coord):
                                                  str(t[1].pad_number)))]
 
 
+# Calls of _register_unblock_via so far in this process.
+_UNBLOCK_VIA_REGISTRATIONS = 0
+
+
+def _tap_search_state(obstacles, pcb_data):
+    """Counts of what a tap search reads beyond its arguments. They show equal
+    state only because a failed tap pass changes the map just by additions
+    through _register_unblock_via, which the first count catches."""
+    return (_UNBLOCK_VIA_REGISTRATIONS, tuple(obstacles.get_stats()),
+            getattr(pcb_data, '_copper_epoch', 0),
+            len(pcb_data.vias), len(pcb_data.segments))
+
+
 # _SCOPE_OVERRIDES_NOTE. A source/target override is the one thing that lets
 # the A* into a cell another net's copper blocks (an allowed cell only lifts a
 # BGA zone), and the multipoint main loop and the tap loop route every edge of
@@ -4396,7 +4409,11 @@ def _register_unblock_via(obstacles, vgx, vgy, layer_names, via=None,
     (inprogress_via_ring_cells: the via's own cell stays open, so the retry
     can still end there), stamped ref-counted into the via map and every
     populated rung, and appended to ``rings`` for
-    _release_unblock_via_rings, which the caller runs on every exit."""
+    _release_unblock_via_rings, which the caller runs on every exit.
+
+    Each call counts in _UNBLOCK_VIA_REGISTRATIONS (see _tap_search_state)."""
+    global _UNBLOCK_VIA_REGISTRATIONS
+    _UNBLOCK_VIA_REGISTRATIONS += 1
     obstacles.add_free_via(vgx, vgy)
     for li in range(len(layer_names)):
         obstacles.add_source_target_cell(vgx, vgy, li)
@@ -7237,11 +7254,16 @@ def _route_multipoint_taps_impl(
     failed_edges = set()  # Track edges that failed to route
     failed_edge_blocking = {}  # edge_key -> (blocked_cells, tgt_xy, {'fwd','bwd','extra'} dir split)
     fallback_attempted = set()  # Pads attempted directly after their MST edge chain failed
+    # (search_inputs, iterations) of this pass's search when it failed and left
+    # _tap_search_state unchanged; the next pass reads it as prev_failed_search.
+    last_failed_search = None
     max_passes = len(remaining_edges) * 2 + len(pad_info)  # Safety limit
 
     for pass_num in range(max_passes):
         if len(routed_indices) == len(pad_info):
             break  # All pads connected
+        prev_failed_search, last_failed_search = last_failed_search, None
+        is_fallback = False
 
         # Find an edge that connects routed to unrouted (skip failed edges)
         edge_to_route = None
@@ -7288,6 +7310,7 @@ def _route_multipoint_taps_impl(
             if best is not None:
                 fallback_attempted.add(best[1])
                 edge_to_route = best
+                is_fallback = True
                 print(f"    Fallback: attempting orphaned pad {best[1]} directly from connected copper")
 
         if edge_to_route is None:
@@ -7453,6 +7476,19 @@ def _route_multipoint_taps_impl(
             [(t[0], t[1]) for t in targets[:8]],
             coord.to_grid_dist(config.track_width + config.clearance))
 
+        edge_waypoints = waypoint_buckets.get(frozenset((src_idx, tgt_idx)), [])
+        search_inputs = ((src_idx, tgt_idx), sources, targets, edge_waypoints,
+                         prox_h_cost, _tap_search_state(obstacles, pcb_data))
+        # Only the previous pass may match: its allowed cells, which the state
+        # does not count, are this pass's. failed_edge_blocking already holds the
+        # repeat's failure, and the total counts the failed search's iterations again.
+        if (is_fallback and prev_failed_search is not None
+                and search_inputs == prev_failed_search[0]):
+            print(f"      Skipped: the previous pass failed this search with "
+                  f"the same sources, targets and map")
+            total_iterations += prev_failed_search[1]
+            continue
+
         # Hold this edge's search diagnostics until its outcome is known:
         # the via-in-pad rescue below often turns a stalled edge into a
         # routed one, and then nothing needs explaining.
@@ -7462,7 +7498,7 @@ def _route_multipoint_taps_impl(
              unblock_segments) = _route_with_via_unblock(
                 router, obstacles, config, sources, targets, track_margin,
                 pcb_data, net_id, print_prefix="      ", direction_labels=("forward", "backward"),
-                waypoints=waypoint_buckets.get(frozenset((src_idx, tgt_idx)), []),
+                waypoints=edge_waypoints,
                 pending_vias=all_vias, pad_sources=False
             )
 
@@ -7574,6 +7610,8 @@ def _route_multipoint_taps_impl(
                     blocked_cells, (tgt_x, tgt_y),
                     {'fwd': list(forward_blocked), 'bwd': list(backward_blocked),
                      'extra': list(_via_conflict_extra)})
+            if _tap_search_state(obstacles, pcb_data) == search_inputs[-1]:
+                last_failed_search = (search_inputs, tap_iterations)
             continue
 
         print(f"      Routed in {tap_iterations} iterations ({tap_elapsed:.2f}s)")
