@@ -21,6 +21,7 @@ A board whose net classes already size its power nets needs neither: when `--tra
 | `--neckdown-taper-length` | 0.5 | Narrow-to-wide width taper (mm, 0 = abrupt) |
 | `--no-power-tap-neckdown` | off | Disable the neck-down retry of failed wide power routes |
 | `--branch-necks` | off | Under `--escalation off`, let a wide net's edge to a pad that no other pad of the net joins run narrow beyond the pad entry where its width does not fit (see [Neck-Down for Failed Power Routes](#neck-down-for-failed-power-routes)) |
+| `--feed-pad REF PAD` | none | A pad where current enters its net, such as a connector's supply pin: `--branch-necks` never routes a branch to it. Repeat for each pad |
 
 The plugin's Route tab has the same fields (Power Nets, Power Widths, and the "Power route neck-down" checkbox).
 
@@ -96,6 +97,9 @@ starts on, ends on or crosses its copper or its pad, in the tap phase or in the 
 `routed as a branch to a lone pad`. It suits a supply net whose small pads feed
 low-current parts, such as a regulator's enable divider or a decoupling capacitor, and
 the caller checks that the pad draws little current.
+A pad where current enters the net, such as a connector's supply pin or a regulator's
+output, carries the whole net's current. Give each such pad as `--feed-pad REF PAD`, and
+no branch leads to it.
 
 ## AI-Powered Power Net Analysis
 

@@ -1841,7 +1841,7 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                 num0, comp_points, comp_pads = _net_component_info(
                     pcb_data, net_id)
 
-        from single_ended_routing import (_branch_neck_allowed, on_branch,
+        from single_ended_routing import (_branch_neck_allowed, _feeds, on_branch,
                                           lands_on_branch, register_branch)
         edge_results = []
         used_widths = []
@@ -1889,7 +1889,8 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                                   f"{defaults.RESCUE_MAX_EDGES_PER_NET}")
             _gst, _g0 = {}, time.time()
             _lone = (len(comp_pads.get(gap_cid, [])) == 1
-                     and _branch_neck_allowed(config))
+                     and _branch_neck_allowed(config)
+                     and not _feeds(config, comp_pads[gap_cid][0]))
             _gap_pad = comp_pads[gap_cid][0] if _lone else None
             result, used_cfg = _attempt_edge(pcb_data, net_id, gap, config,
                                              net_clearances,

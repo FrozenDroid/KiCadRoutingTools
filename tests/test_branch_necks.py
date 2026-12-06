@@ -29,6 +29,8 @@ Checks:
   4. End to end, the same QFN with its next pin on VCC too: both pins
      connected, and the second pin's edge does not start on the first pin's
      branch.
+  5. End to end, as 3 with the QFN pin given as --feed-pad: no branch, and
+     the pin stays open as under plain ``off``.
 
     python3 tests/test_branch_necks.py
 """
@@ -36,6 +38,7 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -116,6 +119,17 @@ uncommit_dropped_result(_pcb, {'new_segments': [_kept_seg, _drop_seg]},
 check("a dropped result's branch is forgotten, the kept result's stays",
       on_branch(_pcb, 5, 5.0, 5.0) and not on_branch(_pcb, 5, 5.0, 9.0))
 
+# ---- 1c. feed pads ----------------------------------------------------------
+print("1c. _feeds")
+from single_ended_routing import _feeds                     # noqa: E402
+_cfg = GridRouteConfig(feed_pads=frozenset({('J1', 'A4'), ('#ab-12', '1')}))
+_pad = lambda r, n: types.SimpleNamespace(component_ref=r, pad_number=n)  # noqa: E731
+check("a listed pad feeds", _feeds(_cfg, _pad('J1', 'A4')))
+check("a repeated reference's later footprint feeds too", _feeds(_cfg, _pad('J1~2', 'A4')))
+check("a footprint without a reference is keyed by its uuid", _feeds(_cfg, _pad('#ab-12', '1')))
+check("another pad doesn't", not _feeds(_cfg, _pad('J1', 'A5')))
+check("without --feed-pad nothing does", not _feeds(GridRouteConfig(), _pad('J1', 'A4')))
+
 # ---- 2. the verdict's clearance ---------------------------------------------
 print("2. static_boxin_hint geometry")
 cfg = GridRouteConfig(track_width=0.2, clearance=0.15)
@@ -132,14 +146,15 @@ check("control: without classes the verdict gives the base clearance",
 
 
 # ---- 3./4. end to end -------------------------------------------------------
-def route(tmp, board, name):
+def route(tmp, board, name, extra=()):
     out = os.path.join(tmp, f'{name}.kicad_pcb')
     r = run_check([sys.executable, '-X', 'utf8', tool('route.py'), board, out,
                    '--nets', 'VCC', '--layers', 'F.Cu',
                    '--track-width', str(TRACK_W), '--clearance', str(CLEARANCE),
                    '--via-size', '0.6', '--via-drill', '0.3',
                    '--escalation', 'off', '--branch-necks',
-                   '--power-nets', 'VCC', '--power-nets-widths', str(NET_W)],
+                   '--power-nets', 'VCC', '--power-nets-widths', str(NET_W),
+                   *extra],
                   accept=True)
     return evidence(out, 'routed board'), r.stdout + r.stderr
 
@@ -280,6 +295,21 @@ try:
               and all(min(pad_dist(x, y, q) for x, y in p[1]) < 1e-3 for q in pins)]
     check("no branch beyond the pad entry feeds both pins", not shared,
           str([round(p[0], 3) for p in shared]))
+
+    print("5. off --branch-necks with the QFN pin as a --feed-pad")
+    out, log = route(tmp, FIXTURE, 'feed', ('--feed-pad', 'U1', '4'))
+    check("the log names no branch", 'routed as a branch to a lone pad' not in log)
+    pcb = parse_kicad_pcb(out)
+    vcc = next(n for n, net in pcb.nets.items() if net.name == 'VCC')
+    segs = [s for s in pcb.segments if s.net_id == vcc]
+    long_pieces = [p for p in narrow_pieces(segs) if p[0] > PAD_ENTRY_NECK_MM + 1e-6]
+    check("no narrow piece runs beyond a pad entry", not long_pieces,
+          str([round(p[0], 3) for p in long_pieces]))
+    r = subprocess.run([sys.executable, '-X', 'utf8', tool('check_connected.py'), out,
+                        '--nets', 'VCC'], capture_output=True, text=True)
+    check("the feed pad stays open, as in plain off",
+          r.returncode == 1 and 'ALL NETS FULLY CONNECTED' not in r.stdout,
+          r.stdout[-300:])
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

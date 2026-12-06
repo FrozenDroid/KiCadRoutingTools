@@ -980,6 +980,7 @@ live board via the pcbnew API.
 | `--neckdown-taper-length` | 0.5 | Narrow-to-wide width taper length in mm (0 = abrupt) |
 | `--no-power-tap-neckdown` | off | Disable the neck-down retry of failed wide power routes |
 | `--branch-necks` | off | Under `--escalation off`, let a wide net's edge to a pad that no other pad of the net joins run narrow beyond the pad entry where its width does not fit (see power-nets.md) |
+| `--feed-pad REF PAD` | none | A pad where current enters its net, such as a connector's supply pin: `--branch-necks` never routes a branch to it. Repeat for each pad |
 
 ```bash
 # Route with wider tracks for power nets

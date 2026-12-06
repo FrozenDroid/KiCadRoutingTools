@@ -8,6 +8,7 @@ from __future__ import annotations
 import env_knobs
 import itertools
 import math
+import re
 import time
 import numpy as np
 from contextlib import contextmanager
@@ -3751,6 +3752,20 @@ def _branch_neck_allowed(config):
     from fab_tiers import may_narrow
     return (getattr(config, 'branch_necks', False) and config.power_tap_neckdown
             and not may_narrow())
+
+
+def _feeds(config, pad) -> bool:
+    """Is ``pad`` one of --feed-pad's pads, where current enters the net?
+    No branch leads to such a pad, because the whole net's current passes
+    through it."""
+    if not config.feed_pads:
+        return False
+    from kicad_parser import DUP_REF_SEP
+    ref = getattr(pad, 'component_ref', None) or ''
+    number = str(getattr(pad, 'pad_number', ''))
+    # A repeated reference's later footprints carry an ordinal suffix (#726).
+    base = re.sub(re.escape(DUP_REF_SEP) + r'\d+$', '', ref)
+    return (ref, number) in config.feed_pads or (base, number) in config.feed_pads
 
 
 def _branches(pcb_data, net_id):
@@ -7623,6 +7638,7 @@ def _route_multipoint_taps_impl(
         _branch = (_branch_on
                    and len(tgt_pad) > 5
                    and getattr(tgt_pad[5], 'component_ref', None) is not None
+                   and not _feeds(config, tgt_pad[5])
                    and sum(1 for _i in range(len(pad_info))
                            if pad_components.get(_i, _i) == _tgt_comp) == 1
                    and sum(1 for _i in range(len(pad_info))

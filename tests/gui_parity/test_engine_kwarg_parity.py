@@ -105,6 +105,7 @@ CLI_ONLY_OK = {
     # --branch-necks: an opt-in under --escalation off for callers that judge
     # a branch's current themselves (Verdigris); no GUI control yet.
     "branch_necks": "opt-in CLI knob; no GUI control yet, the GUI routes with it off",
+    "feed_pads": "used only with branch_necks, which the GUI leaves off",
     # (net_name_patterns was exempted here as "the GUI has no raw globs".
     # REVERSED: ai_plan resolving a plan's globs to exact names BEFORE the
     # call is not the reason the exemption is safe, it is the reason it was
