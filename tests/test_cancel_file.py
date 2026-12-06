@@ -10,8 +10,8 @@ route:
    progress label that was current then, and every later check is True, also
    after the file is gone.
 3. _cli_progress prints a JSON_STEP line for each new label only.
-4. _cancel_file_on, which a retry child's parent checks, gives whether the
-   file exists and prints nothing.
+4. _cancel_file_on gives whether the file exists and prints nothing.
+5. _run_child_group stops a retry child once the file exists.
 """
 import contextlib
 import io
@@ -19,6 +19,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -76,6 +77,12 @@ def main():
                 found = route._cancel_file_on()
             r.append(_ok("a retry's parent sees the file without a line",
                          missing is False and found is True and out.getvalue() == ''))
+
+            t0 = time.time()
+            code, timed_out = route._run_child_group(
+                [sys.executable, '-c', 'import time; time.sleep(60)'], 120, lambda _l: None)
+            r.append(_ok("a retry child stops once the file exists",
+                         time.time() - t0 < 10 and not timed_out and code != 0))
         finally:
             if prev is None:
                 os.environ.pop('KICAD_CANCEL_FILE', None)

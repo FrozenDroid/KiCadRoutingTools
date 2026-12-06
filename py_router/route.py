@@ -409,16 +409,9 @@ _PLANE_CUT: dict = {}
 _PROCESS_T0 = time.time()
 
 
-# KICAD_CANCEL_FILE: the CLI's cooperative cancel. The GUI's Cancel button
-# gives batch_route a cancel_check; the CLI gives it this one when the knob is
-# set. Once the file exists, each pass that takes cancel_check stops before its
-# next net, link or round, the run skips the plane-cut and guide-plan retries,
-# and it writes the board that it routed until then with its --json-out
-# summary. When the file stops a retry's child, the run keeps its own board. A net that no pass reached is in failed_single. A harness that stops
-# a run at a wall-clock limit creates the file there; the routing itself reads
-# no clock. Each new progress label prints as a JSON_STEP line, and the first
-# check that finds the file prints JSON_CANCEL with the label that was current
-# then: the step, and its net, that the run was on when the cancel came.
+# KICAD_CANCEL_FILE: once the file exists, each pass with cancel_check stops
+# before its next net, link or round, and the run skips its retries and writes
+# what it routed. A net that no pass reached is in failed_single.
 _CANCEL = {'seen': False, 'step': None}
 
 
@@ -436,9 +429,7 @@ def _cli_cancel() -> bool:
 
 
 def _cancel_file_on() -> bool:
-    """Whether KICAD_CANCEL_FILE exists, without a JSON_CANCEL line: for a
-    retry child that the file stopped after this run's own route ended. The
-    child's board is then cut short, so the run keeps its own."""
+    """Whether KICAD_CANCEL_FILE exists, without a JSON_CANCEL line."""
     path = env_knobs.CANCEL_FILE
     return bool(path) and os.path.exists(path)
 
@@ -449,6 +440,8 @@ def _cli_progress(current, total, label) -> None:
     if label != _CANCEL['step']:
         _CANCEL['step'] = label
         print('JSON_STEP: ' + json.dumps({'step': label}), flush=True)
+
+
 #: #277: the exit code of a run under --escalation off that ships a pour net
 #: it graded split, which finish_design_rules' 3 does not cover
 PLANE_SPLIT_EXIT = 4
@@ -11276,12 +11269,12 @@ def _run_child_group(cmd, timeout: float, on_line, env=None):
     """Run `cmd` in a process group of its own (_popen_group), handing each
     line of its output to `on_line`. Returns (exit code, timed out).
 
-    The group is stopped (_kill_group) when `timeout` (s) passes, when this
-    process raises, and when it gets SIGTERM or SIGHUP: a new session does
-    not get the signals that a harness timeout, timeout(1) or a closed
-    terminal send this process or its group. While the child runs, those
-    signals raise SystemExit(128 + signal), so the cleanup runs; the earlier
-    handlers come back afterwards."""
+    The group is stopped (_kill_group) when `timeout` (s) passes, when
+    KICAD_CANCEL_FILE appears, when this process raises, and when it gets
+    SIGTERM or SIGHUP: a new session does not get the signals that a harness
+    timeout, timeout(1) or a closed terminal send this process or its group.
+    While the child runs, those signals raise SystemExit(128 + signal), so the
+    cleanup runs; the earlier handlers come back afterwards."""
     import signal
     import subprocess
     import threading
@@ -11309,11 +11302,20 @@ def _run_child_group(cmd, timeout: float, on_line, env=None):
 
         reader = threading.Thread(target=pump, daemon=True)
         reader.start()
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_group(proc)
+        deadline = time.time() + timeout
+        while proc.poll() is None:
+            if _cancel_file_on():
+                _kill_group(proc)
+                break
+            left = deadline - time.time()
+            if left <= 0:
+                timed_out = True
+                _kill_group(proc)
+                break
+            try:
+                proc.wait(timeout=min(1.0, left))
+            except subprocess.TimeoutExpired:
+                pass
         reader.join(timeout=30)
         return proc.returncode, timed_out
     finally:
@@ -11539,7 +11541,7 @@ def _finish_guide_plan(args, rc: int, stage: dict) -> int:
     argv = list(sys.argv[1:])
     idx = [i for i, a in enumerate(argv)
            if not a.startswith('-') and os.path.abspath(a) == out]
-    if bad and _cli_cancel():
+    if bad and (_CANCEL['seen'] or _cancel_file_on()):
         print("Guide plan: the run was cancelled (KICAD_CANCEL_FILE); no retry "
               "without the guides.")
     elif bad and not child_run and idx and os.path.abspath(args.input_file) != out:
@@ -11696,7 +11698,7 @@ def _retry_plane_cut(args, rc: int) -> int:
               "oracle had links, but no final re-grade ran, so there is no "
               "grade to compare an order retry against; no retry.")
         want = False
-    if want and _cli_cancel():
+    if want and (_CANCEL['seen'] or _cancel_file_on()):
         print("Plane cut (#277): the run was cancelled (KICAD_CANCEL_FILE); "
               "no retry.")
         want = False

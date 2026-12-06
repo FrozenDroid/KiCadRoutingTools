@@ -584,9 +584,8 @@ def refresh() -> None:
     g['LEDGER_TRACE'] = _s('KICAD_LEDGER_TRACE')
     g['STOP_AFTER'] = _s('KICAD_STOP_AFTER')
     g['STOP_FILE'] = _s('KICAD_STOP_FILE')
-    # The CLI's cooperative cancel (_cli_cancel in route.py): once this file
-    # exists, the run stops as the GUI's Cancel button stops batch_route, and
-    # writes the board that it routed until then.
+    # Once this file exists, the CLI run stops early and writes what it routed
+    # (_cli_cancel in route.py).
     g['CANCEL_FILE'] = _s('KICAD_CANCEL_FILE')
     g['DUMP_BATCH_KWARGS'] = _s('KICAD_DUMP_BATCH_KWARGS')  # dump file path
     # raw override for underpad outer-ring count ('' = keep the caller's
