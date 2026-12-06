@@ -1,3 +1,15 @@
+fa6e85642ed571e2b326e06a11c767b7b47a4c5a 2026-12-06 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Gate record for the FrozenDroid fork release v0.24.2+verdigris.11 (a CLI build for
+Verdigris), a hand audit of the range 467052c4..fa6e8564: one change commit.
+It adds --feed-pad REF PAD: under --branch-necks, no tap edge or rescue gap to
+such a pad routes as a branch. No rust_router change: the .7 binaries are reused.
+(A) Flags and results data: one new CLI flag, --feed-pad, and its batch_route
+  kwarg feed_pads, both exempted in test_engine_kwarg_parity and
+  test_manifest_plan_parity as used only with --branch-necks, which the GUI
+  leaves off. No new results-data key or environment knob.
+(B) GATES: tests/gui_parity test_engine_kwarg_parity and
+  test_manifest_plan_parity pass with the range.
+
 1ee2f35f0e15650951a312808a5c4f5bbe7eac33 2026-12-06 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
 Gate record for the FrozenDroid fork release v0.24.2+verdigris.10 (a CLI build for
 Verdigris), a hand audit of the range 88f60787..1ee2f35f: one change commit.
