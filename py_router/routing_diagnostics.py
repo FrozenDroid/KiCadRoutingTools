@@ -1109,6 +1109,11 @@ def static_boxin_hint(result, config, pcb_data=None, *, return_verdict=False,
     if iters >= 20000:
         return _ret("")
     finer = config.grid_step / 2
+    # The clearance the obstacle map was stamped at: the widest net class
+    # among the nets this call routes, not the run's base clearance
+    # (obstacle_map.build_base_obstacle_map's effective_clearance).
+    clearance = max(config.clearance,
+                    getattr(config, 'net_clearance_floor', None) or 0.0)
     # #1763: pads off the run grid -- the step that puts them ON grid is the
     # lever, and it is recorded with the verdict for the run's last word.
     _off = (0, 0, None, '')
@@ -1145,7 +1150,7 @@ def static_boxin_hint(result, config, pcb_data=None, *, return_verdict=False,
         f"(neighboring pads + clearance), not by congestion. For fine-pitch "
         f"parts try a finer grid and/or smaller clearance/track, e.g. "
         f"{advice} "
-        f"(current: grid {config.grid_step:g}, clearance {config.clearance:g}, "
+        f"(current: grid {config.grid_step:g}, clearance {clearance:g}, "
         f"track {config.track_width:g} mm)"
         + (f"; {_off[0]} of its {_off[1]} pad(s) sit off the "
            f"{config.grid_step:g} mm grid, and --grid-step {_off[2]:g} puts "
@@ -1154,7 +1159,7 @@ def static_boxin_hint(result, config, pcb_data=None, *, return_verdict=False,
         # the geometry that was in force.
         dict({'verdict': 'boxed_in_static', 'iterations': iters,
               'geometry': {'grid_step': config.grid_step,
-                           'clearance': config.clearance,
+                           'clearance': clearance,
                            'track_width': config.track_width,
                            'via_diameter': getattr(config, 'via_diameter', None)}},
              **({'pads_off_grid': _off[0], 'pads': _off[1],

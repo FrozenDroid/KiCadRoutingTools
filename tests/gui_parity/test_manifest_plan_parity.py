@@ -824,6 +824,8 @@ ROUTE_CLI_ONLY = {
                       "nothing",
     '--centre-ends': "opt-in CLI knob with no GUI control yet; the GUI routes "
                      "with it off",
+    '--branch-necks': "opt-in CLI knob with no GUI control yet; the GUI routes "
+                      "with it off",
     # Files and bookkeeping: the GUI routes the LIVE board and keeps its
     # results in memory, so there is no file for these to name.
     '--output': "the output FILE path (it feeds chain pruning); the GUI "

@@ -759,9 +759,13 @@ def _tally_search(stats, result):
 
 def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
                   strict_endpoints: bool = False, island_points=None,
-                  endpoints=None, stats=None):
+                  endpoints=None, stats=None, branch=False):
     """Try to route one gap inside a scoped window. Returns (result, cfg_used)
     or (None, None). Routes through free space only - no rip-up.
+
+    branch: the gap's island is one pad that no other pad of the net joins,
+    so under --branch-necks its route may run narrow beyond the pad entry
+    (single_ended_routing._branch_neck_allowed).
 
     stats: a dict the rung searches' count and iterations are added to
     (#1806's per-gap line).
@@ -916,7 +920,8 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
                         window=window.board_info.board_bounds)
         result = route_net_with_obstacles(window, net_id, cfg, obstacles, bounds=bounds,
                                           sources_override=src_over,
-                                          targets_override=tgt_over)
+                                          targets_override=tgt_over,
+                                          branch=branch)
         _tally_search(stats, result)
         if result and not result.get('failed'):
             if _result_escapes_window(result, window, cfg):
@@ -1826,6 +1831,8 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                 num0, comp_points, comp_pads = _net_component_info(
                     pcb_data, net_id)
 
+        from single_ended_routing import (_branch_neck_allowed, on_branch,
+                                          lands_on_branch, register_branch)
         edge_results = []
         used_widths = []
         stepped_vias = []   # (via the edge's rung drew, vias it shipped)
@@ -1836,11 +1843,15 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
             if cancel_check and cancel_check():
                 break  # additive copper: keep what landed, stop attempting
             main = _main_component(comp_pads)
+            # A branch laid earlier (--branch-necks) feeds its pad alone: no
+            # gap starts on it.
+            _main_pts = [q for q in comp_points[main]
+                         if not on_branch(pcb_data, net_id, q[0], q[1])]
             gaps = []
             for cid, pts in comp_points.items():
                 if cid == main or cid not in comp_pads:
                     continue
-                pair = _closest_pair(comp_points[main], pts)
+                pair = _closest_pair(_main_pts, pts)
                 if pair is None:
                     continue
                 key = (round((pair[1] + pair[3]) / 2, 2),
@@ -1867,14 +1878,27 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                                   f"Rescue: {net_name} gap {attempts}/"
                                   f"{defaults.RESCUE_MAX_EDGES_PER_NET}")
             _gst, _g0 = {}, time.time()
+            _lone = (len(comp_pads.get(gap_cid, [])) == 1
+                     and _branch_neck_allowed(config))
+            _gap_pad = comp_pads[gap_cid][0] if _lone else None
             result, used_cfg = _attempt_edge(pcb_data, net_id, gap, config,
                                              net_clearances,
-                                             island_points=_isl, stats=_gst)
+                                             island_points=_isl, stats=_gst,
+                                             branch=_lone)
             _gk = (attempts, defaults.RESCUE_MAX_EDGES_PER_NET, gap)
             if result is None:
                 print(_gap_line(*_gk, "no route", _gst, time.time() - _g0))
                 failed_gaps.add(key)
                 continue
+            if lands_on_branch(pcb_data, net_id, result['new_segments'],
+                               result.get('new_vias', [])):
+                # Another pad's current would flow through the branch.
+                print(_gap_line(*_gk, "routed onto a branch (dropped)", _gst,
+                                time.time() - _g0))
+                failed_gaps.add(key)
+                continue
+            _is_branch = _lone and narrow_beyond_pad_entry(
+                pcb_data, net_id, result['new_segments'], config)
             add_route_to_pcb_data(pcb_data, result,
                                   debug_lines=config.debug_lines)
             num_after, comp_points, comp_pads = _net_component_info(pcb_data,
@@ -1891,6 +1915,10 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
             print(_gap_line(*_gk, f"joined ({num} -> {num_after} parts)",
                             _gst, time.time() - _g0))
             num = num_after
+            if _is_branch:
+                register_branch(pcb_data, net_id, result['new_segments'],
+                                result.get('new_vias', []),
+                                _gap_pad)
             if used_cfg.clearance < config.clearance - 1e-9:
                 note_clearance_used(pcb_data, used_cfg.clearance, net_id=net_id,
                                     requested=config.clearance,

@@ -306,6 +306,13 @@ class GridRouteConfig:
     # side where that fits (#1318), narrow only where it does not; beyond it
     # the track returns to the power width wherever the wide clearance fits.
     power_tap_neckdown: bool = True
+    # --branch-necks: under --escalation off, a tap edge from the net's routed
+    # copper to a pad that no other pad of the net joins (a branch) may, when
+    # neither the net's width nor a pad-entry neck reaches the pad, run at the
+    # neck width beyond the pad entry and keep the net's width wherever it
+    # fits. Later edges of the net do not launch from the branch, so it
+    # carries only its pad's current (single_ended_routing._branch_neck_allowed).
+    branch_necks: bool = False
     # #568 per-rung via legality: 0 = the configured via (baseline); 1 = the
     # small fab-rung via where the obstacle map's blocked_vias_small proves it
     # legal (populated only under KICAD_VIA_RUNG=2 dual stamping). Set on a
