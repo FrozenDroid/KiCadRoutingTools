@@ -16,6 +16,9 @@ capacitors on VCC 6-10 mm away, F.Cu only. At a 1.2 mm net width no track of
 
 Checks:
   1. Unit: the branch neck is allowed only under ``off`` with the flag.
+  1b. Unit: new copper that crosses a branch on its layer, or ends on it,
+     touches it; removing the branch's copper, or dropping the result that
+     laid it, forgets the branch.
   2. Unit: the static box-in verdict gives the clearance the map was stamped
      at -- the widest class among the routed nets -- not the run's base.
   3. End to end, ``off`` with --branch-necks, net at 1.2 mm: all three pads
@@ -78,6 +81,40 @@ try:
               not _branch_neck_allowed(GridRouteConfig(branch_necks=True)))
 finally:
     fab_tiers.set_escalation_policy(*prev)
+
+# ---- 1b. the branch registry ------------------------------------------------
+print("1b. lands_on_branch and forget_branch_copper")
+import types                                                 # noqa: E402
+from kicad_parser import Segment, Via                        # noqa: E402
+from pcb_modification import remove_route_from_pcb_data      # noqa: E402
+from single_ended_routing import (lands_on_branch, on_branch,  # noqa: E402
+                                  register_branch)
+_pcb = types.SimpleNamespace(segments=[], vias=[])
+_br = Segment(0.0, 0.0, 10.0, 0.0, 0.2, 'F.Cu', 5)
+_pcb.segments.append(_br)
+register_branch(_pcb, 5, [_br], [], None)
+_cross = Segment(5.0, -3.0, 5.0, 3.0, 0.5, 'F.Cu', 5)
+_under = Segment(5.0, -3.0, 5.0, 3.0, 0.5, 'B.Cu', 5)
+_via = Via(5.0, 3.0, 0.6, 0.3, ['F.Cu', 'B.Cu'], 5)
+check("a track that crosses a branch mid-segment touches it",
+      lands_on_branch(_pcb, 5, [_cross]))
+check("the same track on another layer doesn't",
+      not lands_on_branch(_pcb, 5, [_under]))
+check("a track that ends on a branch touches it",
+      lands_on_branch(_pcb, 5, [Segment(5.0, 3.0, 5.0, 0.05, 0.5, 'B.Cu', 5)]))
+check("a via clear of the branch doesn't", not lands_on_branch(_pcb, 5, [], [_via]))
+remove_route_from_pcb_data(_pcb, {'new_segments': [_br], 'new_vias': []})
+check("removing the branch's copper forgets the branch",
+      not on_branch(_pcb, 5, 5.0, 0.0) and not lands_on_branch(_pcb, 5, [_cross]))
+from single_ended_routing import uncommit_dropped_result    # noqa: E402
+_kept_seg = Segment(0.0, 5.0, 10.0, 5.0, 0.2, 'F.Cu', 5)
+_drop_seg = Segment(0.0, 9.0, 10.0, 9.0, 0.2, 'F.Cu', 5)
+register_branch(_pcb, 5, [_kept_seg], [], None)
+register_branch(_pcb, 5, [_drop_seg], [], None)
+uncommit_dropped_result(_pcb, {'new_segments': [_kept_seg, _drop_seg]},
+                        kept={'new_segments': [_kept_seg]})
+check("a dropped result's branch is forgotten, the kept result's stays",
+      on_branch(_pcb, 5, 5.0, 5.0) and not on_branch(_pcb, 5, 5.0, 9.0))
 
 # ---- 2. the verdict's clearance ---------------------------------------------
 print("2. static_boxin_hint geometry")

@@ -2821,9 +2821,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 edge_floors=None,
                 rule_via_floors: Optional[dict] = None,
                 power_tap_neckdown: bool = True,
-                # --branch-necks: under --escalation off, a tap edge to a lone
-                # pad may run narrow beyond the pad entry
-                # (single_ended_routing._branch_neck_allowed).
+                # --branch-necks: an edge to a lone pad may run narrow beyond
+                # the pad entry (single_ended_routing._branch_neck_allowed).
                 branch_necks: bool = False,
                 neckdown_length: float = 2.5,
                 neckdown_taper_length: float = 0.5,

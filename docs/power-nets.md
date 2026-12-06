@@ -20,7 +20,7 @@ A board whose net classes already size its power nets needs neither: when `--tra
 | `--neckdown-length` | 2.5 | Narrow track length from the pad on a necked-down power route (mm) |
 | `--neckdown-taper-length` | 0.5 | Narrow-to-wide width taper (mm, 0 = abrupt) |
 | `--no-power-tap-neckdown` | off | Disable the neck-down retry of failed wide power routes |
-| `--branch-necks` | off | Under `--escalation off`, let a wide net's edge to a pad that no other pad of the net joins run narrow beyond the pad entry where its width does not fit (see power-nets.md) |
+| `--branch-necks` | off | Under `--escalation off`, let a wide net's edge to a pad that no other pad of the net joins run narrow beyond the pad entry where its width does not fit (see [Neck-Down for Failed Power Routes](#neck-down-for-failed-power-routes)) |
 
 The plugin's Route tab has the same fields (Power Nets, Power Widths, and the "Power route neck-down" checkbox).
 
@@ -92,7 +92,7 @@ with the edge's span, and a hint naming the allowance instead of advising a smal
 joins. When neither the net's width nor a pad-entry neck reaches that pad, the branch is
 routed at the default width and keeps the net's width wherever it fits, however long its
 narrow stretch is. It carries only its pad's current, because no later edge of the net
-starts on its copper or its pad, in the tap phase or in the rescue. The log says
+starts on, ends on or crosses its copper or its pad, in the tap phase or in the rescue. The log says
 `routed as a branch to a lone pad`. It suits a supply net whose small pads feed
 low-current parts, such as a regulator's enable divider or a decoupling capacitor, and
 the caller checks that the pad draws little current.

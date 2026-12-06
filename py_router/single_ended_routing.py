@@ -3754,31 +3754,42 @@ def _branch_neck_allowed(config):
 
 
 def _branches(pcb_data, net_id):
-    """The branches of ``net_id`` this run laid (_branch_neck_allowed): their
-    tracks and vias, and the pad each one feeds."""
+    """The branches of ``net_id`` this run laid (_branch_neck_allowed), each
+    a dict of its tracks and vias (``copper``) and the pad it feeds."""
     reg = getattr(pcb_data, '_branch_necks', None)
     if reg is None:
         reg = pcb_data._branch_necks = {}
-    return reg.setdefault(net_id, {'copper': [], 'pads': []})
+    return reg.setdefault(net_id, [])
 
 
 def register_branch(pcb_data, net_id, segments, vias, pad):
     """Record new copper of ``net_id`` as a branch that feeds ``pad``."""
-    b = _branches(pcb_data, net_id)
-    b['copper'].extend(list(segments) + list(vias))
-    if pad is not None:
-        b['pads'].append(pad)
+    _branches(pcb_data, net_id).append(
+        {'copper': list(segments) + list(vias), 'pad': pad})
+
+
+def forget_branch_copper(pcb_data, segments, vias):
+    """Drop removed tracks and vias from the branches, and each branch that
+    has no copper left, with its pad (remove_route_from_pcb_data)."""
+    reg = getattr(pcb_data, '_branch_necks', None)
+    if not reg:
+        return
+    gone = {id(x) for x in list(segments) + list(vias)}
+    for net_id, branches in reg.items():
+        for b in branches:
+            b['copper'] = [c for c in b['copper'] if id(c) not in gone]
+        reg[net_id] = [b for b in branches if b['copper']]
 
 
 def on_branch(pcb_data, net_id, x, y, r=0.0) -> bool:
     """Is the point (x, y), or a disc of radius ``r`` around it, on a branch
     of ``net_id`` laid earlier: within the copper of a branch's track or via,
     or in the pad a branch feeds?"""
-    b = getattr(pcb_data, '_branch_necks', {}).get(net_id)
-    if not b:
+    branches = getattr(pcb_data, '_branch_necks', {}).get(net_id)
+    if not branches:
         return False
     from check_drc import point_to_pad_distance
-    for c in b['copper']:
+    for c in (c for b in branches for c in b['copper']):
         if hasattr(c, 'start_x'):
             dx, dy = c.end_x - c.start_x, c.end_y - c.start_y
             L2 = dx * dx + dy * dy
@@ -3790,20 +3801,36 @@ def on_branch(pcb_data, net_id, x, y, r=0.0) -> bool:
             d, reach = math.hypot(x - c.x, y - c.y), c.size / 2
         if d < reach + r - 1e-6:
             return True
+    pads = [b['pad'] for b in branches if b['pad'] is not None]
     return any(point_to_pad_distance(x, y, p) < r - 1e-6 or
-               point_to_pad_distance(x, y, p) <= 1e-9 for p in b['pads'])
+               point_to_pad_distance(x, y, p) <= 1e-9 for p in pads)
 
 
 def lands_on_branch(pcb_data, net_id, segments, vias=()) -> bool:
-    """Does new copper of ``net_id`` start, end or bend on a branch laid
-    earlier (on_branch)? Such copper would send another pad's current
-    through the branch."""
-    if not getattr(pcb_data, '_branch_necks', {}).get(net_id):
+    """Does new copper of ``net_id`` touch a branch laid earlier: start, end
+    or bend on it (on_branch), or cross its copper on a layer? Such copper
+    would send another pad's current through the branch."""
+    branches = getattr(pcb_data, '_branch_necks', {}).get(net_id)
+    if not branches:
         return False
     pts = [(p, getattr(s, 'width', 0.0) / 2)
            for s in segments for p in ((s.start_x, s.start_y), (s.end_x, s.end_y))]
     pts += [((v.x, v.y), v.size / 2) for v in vias]
-    return any(on_branch(pcb_data, net_id, x, y, r) for (x, y), r in pts)
+    if any(on_branch(pcb_data, net_id, x, y, r) for (x, y), r in pts):
+        return True
+    from geometry_utils import (point_to_segment_distance_seg,
+                                segment_to_segment_distance_seg)
+    for c in (c for b in branches for c in b['copper']):
+        for s in segments:
+            if hasattr(c, 'start_x'):
+                touch = (c.layer == s.layer and segment_to_segment_distance_seg(
+                    s, c) < (s.width + c.width) / 2 - 1e-6)
+            else:
+                touch = point_to_segment_distance_seg(c.x, c.y, s) < \
+                    (s.width + c.size) / 2 - 1e-6
+            if touch:
+                return True
+    return False
 
 
 # #1452: nets an edge of which failed this run because ``--escalation off``
@@ -4806,10 +4833,10 @@ def uncommit_dropped_result(pcb_data, dropped, kept=None) -> None:
     if kept:
         spare = ({id(v) for v in kept.get('new_vias') or ()}
                  | {id(s) for s in kept.get('new_segments') or ()})
-    _uncommit_unblock_copper(
-        pcb_data,
-        [v for v in dropped.get('new_vias') or () if id(v) not in spare],
-        [s for s in dropped.get('new_segments') or () if id(s) not in spare])
+    _vias = [v for v in dropped.get('new_vias') or () if id(v) not in spare]
+    _segs = [s for s in dropped.get('new_segments') or () if id(s) not in spare]
+    _uncommit_unblock_copper(pcb_data, _vias, _segs)
+    forget_branch_copper(pcb_data, _segs, _vias)   # --branch-necks
 
 
 def _union_frontier_cells(first, second):
@@ -7337,13 +7364,20 @@ def _route_multipoint_taps_impl(
     total_iterations = 0
 
     # --branch-necks: the copper (by id), pads and components of the branches
-    # this call laid narrower than the net beyond a pad entry. A later edge
-    # launches from none of them, so each branch carries only its pad's
-    # current (_branch_neck_allowed).
+    # this call laid. No later edge launches from them (_branch_neck_allowed).
     _branch_ids = set()
     _leaf_pads = set()
     _leaf_comps = set()
     _branch_on = _branch_neck_allowed(config)
+    # A phase-3 retry hands this call the net's earlier taps again: their
+    # branches count too.
+    _prior = getattr(pcb_data, '_branch_necks', {}).get(net_id, ())
+    for _b in _prior:
+        _branch_ids.update(id(_x) for _x in _b['copper'])
+        for _i, _p in enumerate(pad_info):
+            if len(_p) > 5 and _b['pad'] is not None and _p[5] is _b['pad']:
+                _leaf_pads.add(_i)
+                _leaf_comps.add(_p3_comps.get(_i, _i))
     from pcb_modification import narrow_beyond_pad_entry as _narrow_beyond_pad_entry
 
     # Route remaining MST edges in order (longest first)
@@ -7500,6 +7534,9 @@ def _route_multipoint_taps_impl(
                 if not _isl:
                     continue
                 for _cell, _owner in _isl.items():
+                    if _prior and on_branch(pcb_data, net_id, _owner[0],
+                                            _owner[1]):
+                        continue
                     if _cell not in tap_point_map:
                         sources.append(_cell)
                         tap_point_map[_cell] = (_owner[0], _owner[1],
@@ -7780,6 +7817,12 @@ def _route_multipoint_taps_impl(
         _ko_tap = None if _hard_tap else _route_keepout_refusal(
             pcb_data, list(segments) + list(unblock_segments),
             list(vias) + list(unblock_vias))
+        # ...and a branch laid earlier (--branch-necks) feeds its pad alone.
+        if not (_hard_tap or _ko_tap) and lands_on_branch(
+                pcb_data, net_id, list(segments) + list(unblock_segments),
+                list(vias) + list(unblock_vias)):
+            _ko_tap = ("the edge touches a branch (--branch-necks)",
+                       "copper that sends another pad's current through it")
         if _hard_tap or _ko_tap:
             # Terminal-bridge SHORT gate (ux pf9: GND's tap edge into C61 --
             # the anchor cell was blocked, the A* ended a cell short, and the

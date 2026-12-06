@@ -912,6 +912,16 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
                 # window can honestly route. Do not weld a random pair.
                 continue
             src_over = tgt_over = None
+        if src_over and getattr(pcb_data, '_branch_necks', None):
+            # --branch-necks: a branch laid earlier feeds its pad alone, so
+            # the route neither starts nor ends on it.
+            from single_ended_routing import on_branch
+            src_over = [r for r in src_over
+                        if not on_branch(pcb_data, net_id, r[3], r[4])]
+            tgt_over = [r for r in tgt_over
+                        if not on_branch(pcb_data, net_id, r[3], r[4])]
+            if not (src_over and tgt_over):
+                continue
         # #1146: the keep-away band of the whole board's copper, priced only
         # where it reaches the window the rung routes in (the clone is per
         # attempt, so nothing needs clearing). The rung's grid is fine enough
@@ -1843,8 +1853,8 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
             if cancel_check and cancel_check():
                 break  # additive copper: keep what landed, stop attempting
             main = _main_component(comp_pads)
-            # A branch laid earlier (--branch-necks) feeds its pad alone: no
-            # gap starts on it.
+            # A branch laid earlier (--branch-necks) feeds its pad alone: the
+            # gap's main-side anchor is off it (_attempt_edge drops its seeds).
             _main_pts = [q for q in comp_points[main]
                          if not on_branch(pcb_data, net_id, q[0], q[1])]
             gaps = []
