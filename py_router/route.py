@@ -2821,6 +2821,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 edge_floors=None,
                 rule_via_floors: Optional[dict] = None,
                 power_tap_neckdown: bool = True,
+                # --branch-necks: an edge to a lone pad may run narrow beyond
+                # the pad entry (single_ended_routing._branch_neck_allowed).
+                branch_necks: bool = False,
+                # --feed-pad: (reference, pad number) pairs that never get a
+                # branch (single_ended_routing._feeds).
+                feed_pads=None,
                 neckdown_length: float = 2.5,
                 neckdown_taper_length: float = 0.5,
                 json_out: Optional[str] = None,
@@ -3833,6 +3839,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         debug_memory=debug_memory, layer_costs=layer_costs
     )
     config_kwargs['power_tap_neckdown'] = power_tap_neckdown
+    config_kwargs['branch_necks'] = branch_necks
+    config_kwargs['feed_pads'] = frozenset(
+        (str(r), str(n)) for r, n in (feed_pads or ()))
     # #1253: the rules the board's design brief declares join the caller's,
     # read here in the engine so the CLI and the GUI both get them with no
     # flag. Only the OUTERMOST call reads the brief: the nested sub-runs (the
@@ -12024,6 +12033,17 @@ For differential pair routing, use route_diff.py:
     parser.add_argument("--no-power-tap-neckdown", action="store_true",
                         help="Disable neck-down retry of failed power-net tap edges (issue #72): by default a "
                              "wide tap that cannot fit is re-routed at the layer's default width near the pad")
+    parser.add_argument("--branch-necks", action="store_true",
+                        help="Under --escalation off, let a wide net's tap edge to a pad that no other pad "
+                             "of the net joins run narrower than the net's width beyond the "
+                             f"{defaults.PAD_ENTRY_NECK_MM:g} mm pad entry, where the net's width does not fit. "
+                             "The narrow branch then carries only that pad's current: later routes of the net "
+                             "do not start on, end on or cross its copper or its pad.")
+    parser.add_argument("--feed-pad", nargs=2, action="append", default=None,
+                        metavar=("REF", "PAD"),
+                        help="A pad where current enters its net, such as a connector's supply pin, given by "
+                             "its footprint's reference and its pad number. --branch-necks never routes a "
+                             "branch to it. Repeat for each pad.")
     parser.add_argument("--capabilities", action="store_true",
                         help="Print this clone's module and flag inventory as JSON and "
                              "exit. A consumer that pins a KRT clone can only check that "
@@ -12866,6 +12886,8 @@ For differential pair routing, use route_diff.py:
                 power_nets=args.power_nets,
                 power_nets_widths=args.power_nets_widths,
                 power_tap_neckdown=not args.no_power_tap_neckdown,
+                branch_necks=args.branch_necks,
+                feed_pads=args.feed_pad,
                 neckdown_length=args.neckdown_length,
                 neckdown_taper_length=args.neckdown_taper_length,
                 json_out=args.json_out,

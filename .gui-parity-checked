@@ -1,3 +1,42 @@
+fa6e85642ed571e2b326e06a11c767b7b47a4c5a 2026-12-06 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Gate record for the FrozenDroid fork release v0.24.2+verdigris.11 (a CLI build for
+Verdigris), a hand audit of the range 467052c4..fa6e8564: one change commit.
+It adds --feed-pad REF PAD: under --branch-necks, no tap edge or rescue gap to
+such a pad routes as a branch. No rust_router change: the .7 binaries are reused.
+(A) Flags and results data: one new CLI flag, --feed-pad, and its batch_route
+  kwarg feed_pads, both exempted in test_engine_kwarg_parity and
+  test_manifest_plan_parity as used only with --branch-necks, which the GUI
+  leaves off. No new results-data key or environment knob.
+(B) GATES: tests/gui_parity test_engine_kwarg_parity and
+  test_manifest_plan_parity pass with the range.
+
+1ee2f35f0e15650951a312808a5c4f5bbe7eac33 2026-12-06 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Gate record for the FrozenDroid fork release v0.24.2+verdigris.10 (a CLI build for
+Verdigris), a hand audit of the range 88f60787..1ee2f35f: one change commit.
+It keeps later routes of a --branch-necks net off its branches: the rescue drops
+seeds on a branch, a tap or rescue route that crosses a branch fails, a phase-3
+retry counts the branches of the earlier pass, and removed or dropped copper
+leaves the branch registry. No rust_router change: the .7 binaries are reused.
+(A) Flags and results data: no new flag, kwarg, results-data key or
+  environment knob.
+(B) GATES: tests/gui_parity test_engine_kwarg_parity and
+  test_manifest_plan_parity pass with the range.
+
+5733c7cac05941c18039bf126b2c8c6a6baee9f7 2026-12-06 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Gate record for the FrozenDroid fork release v0.24.2+verdigris.9 (a CLI build for
+Verdigris), a hand audit of the range 5be91a75..5733c7ca: one change commit.
+It adds --branch-necks: under --escalation off a tap edge, or a rescue gap, to
+a pad that no other pad of the net joins may run at the neck width beyond the
+pad entry and keeps the net's width where it fits; later edges and gaps of the
+net do not start on that branch. The static box-in verdict gives the clearance
+its map was stamped at. No rust_router change: the .7 binaries are reused.
+(A) Flags and results data: one new CLI flag, --branch-necks, and its
+  batch_route kwarg branch_necks, both exempted in test_engine_kwarg_parity and
+  test_manifest_plan_parity as an opt-in with no GUI control (the GUI routes
+  with it off). No new results-data key or environment knob.
+(B) GATES: tests/gui_parity test_engine_kwarg_parity and
+  test_manifest_plan_parity pass with the range.
+
 7e32243a856ba598bd96abcd351e562d96b2c5f9 2026-12-06 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
 Gate record for the FrozenDroid fork release v0.24.2+verdigris.8 (a CLI build for
 Verdigris), a hand audit of the range 24233a34..7e32243a: three change commits,

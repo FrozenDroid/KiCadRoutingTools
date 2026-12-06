@@ -9811,6 +9811,9 @@ def remove_route_from_pcb_data(pcb_data: PCBData, result: dict) -> None:
 
     if not segments_to_remove and not vias_to_remove:
         return
+    if getattr(pcb_data, '_branch_necks', None):   # --branch-necks
+        from single_ended_routing import forget_branch_copper
+        forget_branch_copper(pcb_data, segments_to_remove, vias_to_remove)
     if getattr(pcb_data, '_route_trace', None) is not None:     # the movie's record
         from route_trace import record
         record(pcb_data, segments_to_remove, vias_to_remove, result, 'rip')
