@@ -1,3 +1,19 @@
+7e32243a856ba598bd96abcd351e562d96b2c5f9 2026-12-06 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Gate record for the FrozenDroid fork release v0.24.2+verdigris.8 (a CLI build for
+Verdigris), a hand audit of the range 24233a34..7e32243a: three change commits,
+their merges and the .7 release commit. 00b42ace changes
+py_router/single_ended_routing.py: an orphan fallback search that repeats the
+previous pass's failed search is skipped. 5f578ed2 and 7e32243a add the
+KICAD_CANCEL_FILE environment knob: the CLI passes a cancel_check and a
+progress_callback to batch_route when it is set, the plane finalize's
+repair_planes calls get cancel_check, and the plane-cut and guide-plan retries
+are skipped, or their child stopped, once the file exists. No rust_router change: the .7 binaries are reused.
+(A) Flags and results data: one new environment knob, KICAD_CANCEL_FILE, read
+  by the CLI only (the GUI passes its own cancel_check). No new CLI flag,
+  batch_route kwarg or results-data key.
+(B) GATES: tests/gui_parity test_engine_kwarg_parity and
+  test_manifest_plan_parity pass with the range.
+
 24233a346632b55f896c6fea602b482220bd5b17 2026-12-05 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
 Gate record for the FrozenDroid fork release v0.24.2+verdigris.7 (a CLI build for
 Verdigris), a hand audit of the range c732bf68..24233a34: two change commits

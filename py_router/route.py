@@ -407,6 +407,41 @@ _PLANE_FINALIZE_DEPTH = 0
 # re-grade's open pad pairs and the pour nets it grades split.
 _PLANE_CUT: dict = {}
 _PROCESS_T0 = time.time()
+
+
+# KICAD_CANCEL_FILE: once the file exists, each pass with cancel_check stops
+# before its next net, link or round, and the run skips its retries and writes
+# what it routed. A net that no pass reached is in failed_single.
+_CANCEL = {'seen': False, 'step': None}
+
+
+def _cli_cancel() -> bool:
+    """batch_route's cancel_check for KICAD_CANCEL_FILE: true from the first
+    check that finds the file on."""
+    if _CANCEL['seen']:
+        return True
+    path = env_knobs.CANCEL_FILE
+    if not path or not os.path.exists(path):
+        return False
+    _CANCEL['seen'] = True
+    print('JSON_CANCEL: ' + json.dumps({'step': _CANCEL['step']}), flush=True)
+    return True
+
+
+def _cancel_file_on() -> bool:
+    """Whether KICAD_CANCEL_FILE exists, without a JSON_CANCEL line."""
+    path = env_knobs.CANCEL_FILE
+    return bool(path) and os.path.exists(path)
+
+
+def _cli_progress(current, total, label) -> None:
+    """batch_route's progress_callback with KICAD_CANCEL_FILE: prints each new
+    label as a JSON_STEP line and keeps it for JSON_CANCEL."""
+    if label != _CANCEL['step']:
+        _CANCEL['step'] = label
+        print('JSON_STEP: ' + json.dumps({'step': label}), flush=True)
+
+
 #: #277: the exit code of a run under --escalation off that ships a pour net
 #: it graded split, which finish_design_rules' 3 does not cover
 PLANE_SPLIT_EXIT = 4
@@ -8457,7 +8492,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         # traveled priced-up layers for free).
                         layer_costs=list(config.layer_costs or []) or None,
                         pcb_data=pcb_data, return_results=True,
-                        progress_callback=_pcb9)
+                        progress_callback=_pcb9, cancel_check=cancel_check)
                     # The engine edits pcb_data's copper in place after its
                     # last sub-run too; nothing cached against the old copper
                     # may answer for the reconcile laps that follow.
@@ -8566,7 +8601,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         # the exact defect that commit set out to close.
                         layer_costs=list(config.layer_costs or []) or None,
                         pcb_data=_live9,
-                        progress_callback=_pcb9)
+                        progress_callback=_pcb9, cancel_check=cancel_check)
                 print(f"  [finalize timing] engine leg: "
                       f"{_time9.time() - _t9:.1f}s")
                 if not _gui9:
@@ -11234,12 +11269,12 @@ def _run_child_group(cmd, timeout: float, on_line, env=None):
     """Run `cmd` in a process group of its own (_popen_group), handing each
     line of its output to `on_line`. Returns (exit code, timed out).
 
-    The group is stopped (_kill_group) when `timeout` (s) passes, when this
-    process raises, and when it gets SIGTERM or SIGHUP: a new session does
-    not get the signals that a harness timeout, timeout(1) or a closed
-    terminal send this process or its group. While the child runs, those
-    signals raise SystemExit(128 + signal), so the cleanup runs; the earlier
-    handlers come back afterwards."""
+    The group is stopped (_kill_group) when `timeout` (s) passes, when
+    KICAD_CANCEL_FILE appears, when this process raises, and when it gets
+    SIGTERM or SIGHUP: a new session does not get the signals that a harness
+    timeout, timeout(1) or a closed terminal send this process or its group.
+    While the child runs, those signals raise SystemExit(128 + signal), so the
+    cleanup runs; the earlier handlers come back afterwards."""
     import signal
     import subprocess
     import threading
@@ -11267,11 +11302,20 @@ def _run_child_group(cmd, timeout: float, on_line, env=None):
 
         reader = threading.Thread(target=pump, daemon=True)
         reader.start()
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_group(proc)
+        deadline = time.time() + timeout
+        while proc.poll() is None:
+            if _cancel_file_on():
+                _kill_group(proc)
+                break
+            left = deadline - time.time()
+            if left <= 0:
+                timed_out = True
+                _kill_group(proc)
+                break
+            try:
+                proc.wait(timeout=min(1.0, left))
+            except subprocess.TimeoutExpired:
+                pass
         reader.join(timeout=30)
         return proc.returncode, timed_out
     finally:
@@ -11497,7 +11541,10 @@ def _finish_guide_plan(args, rc: int, stage: dict) -> int:
     argv = list(sys.argv[1:])
     idx = [i for i, a in enumerate(argv)
            if not a.startswith('-') and os.path.abspath(a) == out]
-    if bad and not child_run and idx and os.path.abspath(args.input_file) != out:
+    if bad and (_CANCEL['seen'] or _cancel_file_on()):
+        print("Guide plan: the run was cancelled (KICAD_CANCEL_FILE); no retry "
+              "without the guides.")
+    elif bad and not child_run and idx and os.path.abspath(args.input_file) != out:
         record['retry'] = _guide_plan_retry(args, argv, idx[-1], out, bad, board,
                                             stage['run_nets'])
         if record['retry'].get('kept'):
@@ -11577,6 +11624,9 @@ def _guide_plan_retry(args, argv, out_idx, out, bad, board, run_nets) -> dict:
             lambda line: print(f"  [guide retry] {line}", flush=True), env=env)
         rec['exit'] = returncode
         child_out = tmp_stem + '.kicad_pcb'
+        if _cancel_file_on():
+            rec['why'] = 'the run was cancelled (KICAD_CANCEL_FILE)'
+            return rec
         if timed_out or not os.path.isfile(child_out):
             rec['why'] = 'timed out' if timed_out else 'wrote no board'
             return rec
@@ -11648,6 +11698,10 @@ def _retry_plane_cut(args, rc: int) -> int:
               "oracle had links, but no final re-grade ran, so there is no "
               "grade to compare an order retry against; no retry.")
         want = False
+    if want and (_CANCEL['seen'] or _cancel_file_on()):
+        print("Plane cut (#277): the run was cancelled (KICAD_CANCEL_FILE); "
+              "no retry.")
+        want = False
     if want and 'pre_finalize' not in _PLANE_CUT:
         print("Plane cut (#277): no board from before the plane finalize was "
               "stored (KICAD_PLANE_FINALIZE=0, or it could not be read), so "
@@ -11695,6 +11749,7 @@ def _retry_plane_cut(args, rc: int) -> int:
           f"turns this off)...", flush=True)
     env = dict(os.environ, KICAD_PLANE_CUT_RETRY_CHILD='1')
     lines, held_min, child, timed_out, kept = [], [], None, False, False
+    cancelled = False
     returncode = None
 
     def on_line(line):
@@ -11713,7 +11768,8 @@ def _retry_plane_cut(args, rc: int) -> int:
                     child = json.loads(line[len('JSON_PLANE_CUT: '):])
                 except ValueError:
                     child = None
-        better = (not timed_out and child is not None
+        cancelled = _cancel_file_on()
+        better = (not timed_out and not cancelled and child is not None
                   and returncode in (0, rc)
                   and _plane_cut_better(child, rec)
                   and os.path.isfile(tmp_stem + '.kicad_pcb'))
@@ -11737,7 +11793,8 @@ def _retry_plane_cut(args, rc: int) -> int:
             print(held_min[-1])
         return returncode
     print("Plane cut (#277): kept the first order; the reversed order "
-          + ("timed out." if timed_out else
+          + ("was cancelled (KICAD_CANCEL_FILE)." if cancelled else
+             "timed out." if timed_out else
              f"exited {returncode} with {_plane_cut_counts(child)}."
              if child is not None else
              f"exited {returncode} without a record."))
@@ -12885,7 +12942,9 @@ For differential pair routing, use route_diff.py:
                 add_teardrops=args.add_teardrops,
                 centre_ends=args.centre_ends,
                 collect_stats=args.stats,
-                fix_drc_settings=not args.no_fix_drc_settings)
+                fix_drc_settings=not args.no_fix_drc_settings,
+                cancel_check=_cli_cancel if env_knobs.CANCEL_FILE else None,
+                progress_callback=_cli_progress if env_knobs.CANCEL_FILE else None)
 
     if args.preview:
         _ok, _fail, _t, _data = _preview_out
