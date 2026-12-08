@@ -1,3 +1,16 @@
+b7f01b61a7753dcc3b30c7cbf5341e7b86d528b9 2026-12-08 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Gate record for the FrozenDroid fork release v0.24.2+verdigris.12 (a CLI build for
+Verdigris), a hand audit of the range c3a0b713..b7f01b61: one change commit.
+It adds the environment knob KICAD_JSON_PROGRESS: with it set, the CLI prints a
+JSON_PROGRESS line each time a net's copper changes. The hooks only read the
+board. No rust_router change: the crate is the one of .7.
+(A) Flags and results data: no new flag, kwarg or results-data key. One new
+  environment knob, KICAD_JSON_PROGRESS, read only by the CLI's progress_events
+  module, which the GUI leaves off as intended: its output is for a caller that
+  reads the CLI's stdout.
+(B) GATES: tests/gui_parity test_engine_kwarg_parity and
+  test_manifest_plan_parity pass with the range.
+
 fa6e85642ed571e2b326e06a11c767b7b47a4c5a 2026-12-06 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
 Gate record for the FrozenDroid fork release v0.24.2+verdigris.11 (a CLI build for
 Verdigris), a hand audit of the range 467052c4..fa6e8564: one change commit.
