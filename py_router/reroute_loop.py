@@ -7,6 +7,7 @@ during diff pair or single-ended routing, extracted from route.py.
 from __future__ import annotations
 
 import time
+import progress_events as _pe  # KICAD_JSON_PROGRESS: the copper events
 from typing import List, Tuple
 
 from routing_state import (RoutingState, record_net_event, record_rip_ancestry,
@@ -297,6 +298,9 @@ def run_reroute_loop(
             total_failed = failed_so_far + failed
             failed_str = f" ({total_failed} failed)" if total_failed > 0 else ""
             print(f"\n[REROUTE {route_index}/{current_total}{failed_str}] Re-routing ripped net {ripped_net_name}")
+            if _pe.ENABLED:
+                _pe.sync_all(pcb_data, 'reroute_loop')
+                _pe.net_start(ripped_net_name, route_index, current_total, total_failed, len(reroute_queue), 'reroute_loop')
 
             # Update progress for reroute
             if progress_callback:
@@ -412,6 +416,8 @@ def run_reroute_loop(
                 iterations = result['iterations'] if result else 0
                 total_iterations += iterations
                 print(f"  REROUTE FAILED: ({elapsed:.2f}s) - attempting rip-up and retry...")
+                if _pe.ENABLED:
+                    _pe.net_failed(ripped_net_name, 'reroute_loop', retry='rip-up')
 
                 # Restore working obstacles before rip-up/retry (in-place approach)
                 if reroute_via_cells is not None and state.working_obstacles is not None:

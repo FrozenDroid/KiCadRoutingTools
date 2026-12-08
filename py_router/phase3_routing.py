@@ -11,6 +11,7 @@ Phase 3 connects remaining pads to the main route.
 from __future__ import annotations
 
 import env_knobs
+import progress_events as _pe  # KICAD_JSON_PROGRESS: the copper events
 import os
 import time
 from dataclasses import dataclass
@@ -670,6 +671,9 @@ def run_phase3_tap_routing(
 
         net_index += 1
         net_name = pcb_data.nets[net_id].name if net_id in pcb_data.nets else f"Net {net_id}"
+        if _pe.ENABLED:
+            _pe.sync_all(pcb_data, 'multipoint_phase3')
+            _pe.net_start(net_name, net_index, len(_p3_pairs), global_tap_failed, len(phase3_ripped_nets), 'multipoint_phase3')
         if progress_callback:
             progress_callback(net_index, total_multipoint_nets, net_name)
 

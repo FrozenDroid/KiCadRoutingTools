@@ -7,6 +7,7 @@ extracted from route.py for better maintainability.
 from __future__ import annotations
 
 import env_knobs
+import progress_events as _pe  # KICAD_JSON_PROGRESS: the copper events
 import os
 import time
 from typing import List, Tuple, Optional, Any, Dict, Set
@@ -740,6 +741,10 @@ def route_single_ended_nets(
         _ripped = len(reroute_queue) if reroute_queue else 0
         ripped_str = f" ({_ripped} ripped)" if _ripped else ""
         print(f"\n[{route_index}/{total_routes}{failed_str}{ripped_str}] Routing {net_name} (id={net_id})")
+        if _pe.ENABLED:
+            # Reports copper that changed without a call of pcb_modification's four functions, such as the stub trim.
+            _pe.sync_all(pcb_data, 'main_loop')
+            _pe.net_start(net_name, route_index, total_routes, failed, _ripped, 'main_loop')
 
         # Report progress
         if progress_callback is not None:
@@ -938,6 +943,8 @@ def route_single_ended_nets(
             # explanation the reader wants -- print them ahead of the verdict.
             flush_diagnostics(diag_buf)
             print(f"  FAILED: Could not find route ({elapsed:.2f}s)")
+            if _pe.ENABLED:
+                _pe.net_failed(net_name, 'main_loop', iterations=iterations)
             total_iterations += iterations
 
             # #907: did --same-net-pad-clearance close the last via site? Asked

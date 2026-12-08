@@ -7,6 +7,7 @@ self-intersecting or redundant segments.
 from __future__ import annotations
 
 import math
+import progress_events as _pe  # KICAD_JSON_PROGRESS: the copper events
 import os
 from collections import defaultdict
 from typing import Dict, List, NamedTuple, Optional, Tuple
@@ -9601,6 +9602,8 @@ def add_route_to_pcb_data(pcb_data: PCBData, result: dict, debug_lines: bool = F
     if getattr(pcb_data, '_route_trace', None) is not None:     # the movie's record
         from route_trace import record
         record(pcb_data, cleaned_segments, result.get('new_vias') or [], result, trace_event)
+    if _pe.ENABLED:
+        _pe.sync_result(pcb_data, result, cleaned_segments, result.get('new_vias') or [], trace_event)
 
 
 def adopt_restored_stubs(pcb_data: PCBData, result: dict) -> None:
@@ -9868,6 +9871,8 @@ def remove_route_from_pcb_data(pcb_data: PCBData, result: dict) -> None:
                     kept_rev.append(via)
             kept_vias = kept_rev[::-1]
         pcb_data.vias = kept_vias
+    if _pe.ENABLED:
+        _pe.sync_result(pcb_data, result, segments_to_remove, vias_to_remove, 'rip')
 
 
 def remove_net_from_pcb_data(pcb_data: PCBData, net_id: int) -> Tuple[List[Segment], List[Via]]:
@@ -9893,6 +9898,8 @@ def remove_net_from_pcb_data(pcb_data: PCBData, net_id: int) -> Tuple[List[Segme
     pcb_data.segments = [s for s in pcb_data.segments
                          if s.net_id != net_id or getattr(s, 'graphic', False)]
     pcb_data.vias = [v for v in pcb_data.vias if v.net_id != net_id]
+    if _pe.ENABLED:
+        _pe.sync_result(pcb_data, {'net_id': net_id}, removed_segments, removed_vias, 'rip')
 
     return removed_segments, removed_vias
 
@@ -9907,3 +9914,5 @@ def restore_net_to_pcb_data(pcb_data: PCBData, segments: List[Segment], vias: Li
     """
     pcb_data.segments.extend(segments)
     pcb_data.vias.extend(vias)
+    if _pe.ENABLED:
+        _pe.sync_result(pcb_data, None, segments, vias, 'restore')
