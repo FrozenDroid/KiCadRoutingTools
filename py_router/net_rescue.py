@@ -42,6 +42,7 @@ Design constraints (#331/#371 review):
 """
 
 import env_knobs
+import progress_events as _pe  # KICAD_JSON_PROGRESS: the copper events
 import contextlib
 import math
 import os
@@ -1401,6 +1402,9 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
 
     print(f"\nPer-net fine-parameter rescue (#331/#371): "
           f"{len(candidates)} candidate net(s)")
+    if _pe.ENABLED:
+        _pe.sync_all(pcb_data, 'before_rescue')
+        _pe.phase('rescue', candidates=len(candidates))
     summary = {'attempted': 0, 'recovered': [], 'improved': [],
                'unchanged': [], 'pads_reconnected': 0, 'widths': {},
                'time': 0.0}

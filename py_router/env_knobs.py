@@ -587,6 +587,9 @@ def refresh() -> None:
     # Once this file exists, the CLI run stops early and writes what it routed
     # (_cli_cancel in route.py).
     g['CANCEL_FILE'] = _s('KICAD_CANCEL_FILE')
+    # The CLI prints a JSON_PROGRESS line each time a net's copper changes
+    # (progress_events.py).
+    g['JSON_PROGRESS'] = _opt_in('KICAD_JSON_PROGRESS')
     g['DUMP_BATCH_KWARGS'] = _s('KICAD_DUMP_BATCH_KWARGS')  # dump file path
     # raw override for underpad outer-ring count ('' = keep the caller's
     # default, which differs by escape method; consumer parses float/inf)

@@ -30,6 +30,7 @@ emitted results) must be identical.
 from __future__ import annotations
 
 import os
+import progress_events as _pe  # KICAD_JSON_PROGRESS: the copper events
 import env_knobs
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional
@@ -359,6 +360,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         counts['stub_gaps_snapped'] = _snapped
         _trace('snap')
         if _snapped:
+            _pe.sync_all(pcb_data, 'cleanup:closed')
             print(f"{label}Closed {_snapped} stub gap(s) to same-net copper")
 
     if phantom:
@@ -375,6 +377,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         counts['phantom_vias'] = _ph_vias
         _trace('phantom')
         if _ph_segs or _ph_vias:
+            _pe.sync_all(pcb_data, 'cleanup:dropped')
             print(f"{label}Dropped {_ph_segs} phantom segment(s) and {_ph_vias} "
                   f"phantom via(s) not on the board from the write-list")
 
@@ -395,6 +398,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     _as_n = _area_split(results, pcb_data, config, None)
     counts['area_edge_splits'] = _as_n
     if _as_n:
+        _pe.sync_all(pcb_data, 'cleanup:rule-area')
         print(f"{label}Rule-area edges: split {_as_n} track(s) where they leave "
               f"a tightened area (#1843)")
 
@@ -429,6 +433,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
             _what = ("skew- or length-graded net(s) keep their input copper "
                      "(#1759, #1851): " if _ro_ids & _len_ids else
                      "skew-graded net(s) keep their input copper (#1759): ")
+            _pe.sync_all(pcb_data, 'cleanup:graze')
             print(f"{label}Graze passes: {len(_ro_ids)} {_what}"
                   + ', '.join(sorted(pcb_data.nets[i].name for i in _ro_ids
                                      if i in pcb_data.nets)[:6])
@@ -458,11 +463,13 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         _trace('graze')
         strip.extend(_gz_strip)
         if _gz_segs:
+            _pe.sync_all(pcb_data, 'cleanup:graze')
             print(f"{label}Graze prune: removed {_gz_segs} grazing segment(s) "
                   f"across {_gz_nets} net(s)")
         _yielded = sorted({pcb_data.nets[s.net_id].name for s in _gz_strip
                            if s.net_id in _ro_ids and s.net_id in pcb_data.nets})
         if _yielded:
+            _pe.sync_all(pcb_data, 'cleanup:graze')
             print(f"{label}Graze prune: the hold yields on {len(_yielded)} "
                   f"graded net(s), whose input copper grazed a foreign net "
                   f"(#1851): " + ', '.join(_yielded[:6])
@@ -479,6 +486,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         _trace('weld_detour')
         strip.extend(_wd_strip)
         if _wd_segs:
+            _pe.sync_all(pcb_data, 'cleanup:detour')
             print(f"{label}Detour weld: removed {_wd_segs} redundant grazing "
                   f"detour seg(s) across {_wd_nets} net(s)")
 
@@ -492,6 +500,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         _trace('octolinear')
         strip.extend(_nz_strip)
         if _nz_segs:
+            _pe.sync_all(pcb_data, 'cleanup:graze')
             print(f"{label}Graze nudge: re-bent grazing octolinear jog(s) "
                   f"on {_nz_nets} net(s)")
 
@@ -513,6 +522,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         _trace('microshift')
         strip.extend(_strip)
         if _segs:
+            _pe.sync_all(pcb_data, 'cleanup:graze')
             print(f"{label}Graze micro-shift: moved copper by its clearance "
                   f"shortfall on {_nets} net(s)")
 
@@ -540,6 +550,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         counts['vias_nudged'] = _vn_moved
         _trace('via_nudge')
         if _vn_moved:
+            _pe.sync_all(pcb_data, 'cleanup:via')
             print(f"{label}Via nudge: moved {_vn_moved} grazing via(s) on "
                   f"{_vn_nets} net(s) by their sub-grid clearance shortfall (#280)")
 
@@ -566,6 +577,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         _trace('cycles')
         strip.extend(_cy_strip)
         if _cy_segs:
+            _pe.sync_all(pcb_data, 'cleanup:cycle')
             print(f"{label}Cycle prune: removed {_cy_segs} redundant loop "
                   f"segment(s) across {_cy_nets} net(s)")
         # #1978: a loop whose two ends are one via -- a track passing over
@@ -582,6 +594,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         counts['via_loops_excised'] = _vl_n
         _trace('via_loops')
         if _vl_n:
+            _pe.sync_all(pcb_data, 'cleanup:via-shorted')
             print(f"{label}Via-shorted loops: cut out {_vl_n} loop(s) a track "
                   f"closed by passing over its own via ({_vl_segs} segment(s) "
                   f"removed)")
@@ -602,6 +615,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     _trace('strict_collapse')
     strip.extend(_sc_strip)
     if _sc_n:
+        _pe.sync_all(pcb_data, 'cleanup:strict')
         print(f"{label}Strict collapse: removed {_sc_n} redundant segment(s)"
               + (f" and {_sc_stats['vias']} via(s) they freed"
                  if _sc_stats.get('vias') else "")
@@ -627,6 +641,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         # Vias are named separately: since #659 an island can be a BARE VIA
         # with no track at all, where "(0 segment(s))" alone would read as a
         # no-op report.
+        _pe.sync_all(pcb_data, 'cleanup:orphan')
         print(f"{label}Orphan islands: removed {_oi_n} pad-less copper "
               f"island(s) ({_oi_segs} segment(s)"
               + (f", {_oi_nv} via(s)" if _oi_nv else "") + ")")
@@ -641,6 +656,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     _trace('sweep')
     strip.extend(_de_strip)
     if _de_segs or _de_vias:
+        _pe.sync_all(pcb_data, 'cleanup:dead-end')
         print(f"{label}Dead-end sweep: trimmed {_de_segs} dead-end segment(s) "
               f"and {_de_vias} unsupported via(s)")
 
@@ -655,6 +671,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     _trace('dangle_trim')
     strip.extend(_dt_strip)
     if _dt_n:
+        _pe.sync_all(pcb_data, 'cleanup:dangle')
         print(f"{label}Dangle trim: cut {_dt_n} dead-end tail(s) back to their "
               f"mid-body anchor")
 
@@ -664,6 +681,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         counts['width_necked'] = _necked
         _trace('neck')
         if _necked:
+            _pe.sync_all(pcb_data, 'cleanup:width')
             print(f"{label}Width neck: narrowed {_necked} wide segment(s) "
                   f"grazing a foreign pad")
 
@@ -701,6 +719,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         _trace('smooth')
         strip.extend(_sm_strip)
         if _sm_n:
+            _pe.sync_all(pcb_data, 'cleanup:octolinear')
             print(f"{label}Octolinear smoothing: collapsed "
                   f"{_sm_stats.get('spans', 0)} staircase span(s) on "
                   f"{_sm_nets} net(s), -{_sm_stats.get('saved_mm', 0.0):.2f} mm "
@@ -724,6 +743,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         _bridged = close_soft_joints(results, pcb_data, scope_net_ids, config)
         counts['soft_joints_bridged'] = _bridged
         if _bridged:
+            _pe.sync_all(pcb_data, 'cleanup:bridged')
             print(f"{label}Bridged {_bridged} same-net soft joint(s) with a tiny "
                   f"connector")
 
@@ -755,6 +775,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         _trace('final_strict_collapse')
         strip.extend(_fc_strip)
         if _fc_n:
+            _pe.sync_all(pcb_data, 'cleanup:final')
             print(f"{label}Final strict collapse: removed {_fc_n} redundant "
                   f"segment(s)"
                   + (f" and {_fc_stats['vias']} via(s) they freed"
@@ -775,6 +796,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         _trace('merge_collinear')
         strip.extend(_mc_strip)
         if _mc_n:
+            _pe.sync_all(pcb_data, 'cleanup:merged')
             print(f"{label}Merged {_mc_stats.get('joints', 0)} collinear joint(s) "
                   f"on {_mc_nets} net(s): -{_mc_n} redundant segment(s) (#811)")
 
@@ -782,6 +804,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     _as_n = _area_split(results, pcb_data, config, None)
     counts['area_edge_splits'] += _as_n
     if _as_n:
+        _pe.sync_all(pcb_data, 'cleanup:rule-area')
         print(f"{label}Rule-area edges: split {_as_n} track(s) the passes above "
               f"joined across a tightened area's edge (#1843)")
 

@@ -44,6 +44,7 @@ from kicad_writer import (
     modify_segment_layers
 )
 from output_writer import write_routed_output
+import progress_events as _pe  # KICAD_JSON_PROGRESS: the copper events
 from cleanup_pipeline import (run_post_route_cleanup, verify_board_file_parity,
                               verify_written_file_parity)
 from schematic_updater import apply_swaps_to_schematics
@@ -1700,6 +1701,7 @@ def _shipped_skew_rows1798(in_run_rows, at_input, shipped):
     return rows
 
 
+@_pe.late_step('strict_collapse1063')
 def _late_strict_collapse1063(pcb_data, output_file, return_results, results_data,
                               write_model, input_signature, scope_names,
                               keep_input_copper):
@@ -1915,6 +1917,7 @@ def _merge_staged_oracle_copper(orc, results_data, pcb_data,
           f"matched this run's own copper)")
 
 
+@_pe.late_step('centre_ends')
 def _late_centre_ends(pcb_data, output_file, return_results, results_data,
                       write_model, input_signature, scope_names, config):
     """--centre-ends: carry the run's track ends on to the centre of the pad or
@@ -1984,6 +1987,7 @@ def _late_centre_ends(pcb_data, output_file, return_results, results_data,
         return 0
 
 
+@_pe.late_step('soft_joint_bridge984')
 def _late_soft_joint_bridge984(pcb_data, output_file, return_results,
                                results_data, write_model, scope_names, config):
     """Bridge the soft joints copper laid AFTER the run's cleanup left (#984).
@@ -2048,6 +2052,7 @@ def _late_soft_joint_bridge984(pcb_data, output_file, return_results,
         return 0
 
 
+@_pe.late_step('dangling_via_sweep1166')
 def _late_dangling_via_sweep1166(pcb_data, output_file, return_results,
                                  results_data, write_model, input_signature,
                                  scope_names, keep_input_copper):
@@ -2168,6 +2173,7 @@ def _late_dangling_via_sweep1166(pcb_data, output_file, return_results,
         return 0, 0
 
 
+@_pe.late_step('stacked_dedup162')
 def _late_stacked_dedup162(pcb_data, output_file, return_results, results_data,
                            write_model, input_signature, scope_names,
                            keep_input_copper):
@@ -2284,6 +2290,7 @@ def _late_stacked_dedup162(pcb_data, output_file, return_results, results_data,
         return 0
 
 
+@_pe.late_step('kicad_dangling_split1217')
 def _late_kicad_dangling_split1217(pcb_data, output_file, return_results,
                                    results_data, write_model, input_signature,
                                    scope_names, keep_input_copper):
@@ -2416,6 +2423,7 @@ def _late_kicad_dangling_split1217(pcb_data, output_file, return_results,
         return 0
 
 
+@_pe.late_step('area_edge_split1843')
 def _late_area_edge_split1843(pcb_data, output_file, return_results,
                               results_data, write_model, input_signature,
                               scope_names, config):
@@ -2539,6 +2547,7 @@ def _unfinished_net_ids(routed_results, single_ended_nets, terminal_restores=Non
     return out
 
 
+@_pe.late_step('orphan_sweep659')
 def _late_orphan_sweep659(pcb_data, output_file, return_results, results_data,
                           protect_unfinished, keep_input_copper, skip_routing):
     """Sweep pad-less copper islands off the FINAL board (#659).
@@ -2624,6 +2633,7 @@ def _late_orphan_sweep659(pcb_data, output_file, return_results, results_data,
         print(f"  (late orphan sweep skipped: {_e})")
 
 
+@_pe.late_step('finished_dead_end_sweep1525')
 def _late_finished_dead_end_sweep1525(pcb_data, output_file, return_results,
                                       results_data, write_model,
                                       input_signature, protected_names,
@@ -2785,6 +2795,7 @@ def _art_terminals_scoped(fn):
     return wrapper
 
 
+@_pe.scoped_run
 @_art_terminals_scoped
 def batch_route(input_file: str, output_file: str, net_names: List[str],
                 layers: List[str] = None,
@@ -3226,6 +3237,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     else:
         print("Using provided PCB data...")
     _clk.mark("load board")
+    if _pe.ENABLED:
+        _pe.attach(pcb_data)
+        _pe.phase('setup')
     # Mask artwork keeps new copper out unless the run opts out. An in-memory
     # board handed to a nested sub-run keeps what its parent run chose.
     if not _pcb_in_memory or pcb_data.board_info.mask_keepouts is None:
@@ -5311,11 +5325,17 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     _clk.mark("congestion fields, rippable-net registration")
     _clk.total()
     # Route single-ended nets
+    if _pe.ENABLED:
+        _pe.sync_all(pcb_data, 'setup')
+        _pe.phase('main_loop', nets=len(single_ended_nets))
     se_successful, se_failed, se_time, se_iterations, route_index, user_quit = route_single_ended_nets(
         state, single_ended_nets,
         route_index_start=route_index,
         cancel_check=cancel_check, progress_callback=progress_callback
     )
+    if _pe.ENABLED:
+        _pe.sync_all(pcb_data, 'main_loop')
+        _pe.phase('reroute_loop', queued=len(state.reroute_queue or ()))
     successful += se_successful
     failed += se_failed
     total_time += se_time
@@ -5379,6 +5399,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         if progress_callback:
             progress_callback(current, num_multipoint_nets, f"Multi-point: {net_name}")
 
+    if _pe.ENABLED:
+        _pe.sync_all(pcb_data, 'reroute_loop')
+        _pe.phase('multipoint_phase3', nets=num_multipoint_nets)
     if not _ckpt_stop:
       run_phase3_tap_routing(
         state=state,
@@ -5778,6 +5801,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # Final progress update
     if progress_callback:
         progress_callback(total_routes, total_routes, "Routing complete")
+    if _pe.ENABLED:
+        _pe.sync_all(pcb_data, 'routing_passes')
+        _pe.phase('routing_complete')
 
     # Build summary data
     import json
@@ -6029,6 +6055,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             _len_before1851 = _lws1851(pcb_data, _skew_path1759, sweep_scope_ids)
         except Exception as _e1851:
             print(f"  (#1851 length snapshot failed: {_e1851})")
+    if _pe.ENABLED:
+        _pe.sync_all(pcb_data, 'before_cleanup')
+        _pe.phase('cleanup')
     _cleanup = None if (_ckpt_stop and not _ckpt_cleanup) else run_post_route_cleanup(
         results, pcb_data, sweep_scope_ids, config,
         protect_net_ids=_protect_unfinished,
@@ -7897,6 +7926,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         if final_reconcile:
             _cap_moves_in_run666('write')
     else:
+        if _pe.ENABLED:
+            _pe.sync_all(pcb_data, 'before_write')
+            _pe.phase('write_output')
         # Write output file using extracted output_writer module
         wrote = write_routed_output(
             input_file=input_file,
@@ -8241,6 +8273,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # #1896: the zone nets this step's plane finalize served, whose pads the
     # end of the run counts per tap via on the board it ships (None: no
     # finalize ran).
+    if _pe.ENABLED and output_file and not return_results:
+        _pe.sync_file(output_file, 'write_output')
     _tap_nets1896 = None
     if (final_reconcile and (not skip_routing or _fin_only)
             and not _ckpt_stop and not quick
@@ -8249,6 +8283,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             and os.environ.get('KICAD_PLANE_FINALIZE', '1') == '1'):
         try:
             _finalize_depth(+1)
+            if _pe.ENABLED:
+                _pe.phase('plane_finalize')
             # #277: the pour-net copper of the board before the finalize, so
             # _retry_plane_cut counts the copper the finalize and the passes
             # after it add, not the run's own routing of a pour net
@@ -9040,6 +9076,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                   f"{RESET}")
         finally:
             _finalize_depth(-1)
+            if _pe.ENABLED and output_file and not return_results:
+                _pe.sync_file(output_file, 'plane_finalize')
             if '_dsc1063' in locals():
                 _dsc1063(-1)
             # Drop the GUI oracle's staging files (locals() guard: the names
@@ -9100,6 +9138,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # Half 2 (after the reconciliation) re-audits those pours and, where the
     # weld cannot mend one, refuses the reconciliation unless it connected
     # more than it cut.
+    if _pe.ENABLED and output_file and not return_results:
+        _pe.file_leads(pcb_data, output_file)
     _vp_snap = None
     _vp_ran = False
     if (final_reconcile and not skip_routing and not _ckpt_stop
@@ -9180,6 +9220,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         print(f"\nFinal reconciliation: retrying {len(_rec_names)} "
               f"incomplete/custody net(s) against the finished board: "
               f"{', '.join(_rec_names)}")
+        if _pe.ENABLED:
+            _pe.phase('reconciliation', nets=list(_rec_names))
         _vp_ran = True
         try:
             _rk = dict(_reconcile_kwargs)
@@ -9693,6 +9735,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         except Exception as _e:
             _RECONCILE_RAISED[0] = True
             print(f"{RED}  final reconciliation pass failed: {_e}{RESET}")
+        if _pe.ENABLED and output_file and not return_results:
+            _pe.sync_file(output_file, 'reconciliation')
+            _pe.phase('end_of_run_steps')
 
     # #589 post-reconciliation oracle RE-AUDIT (KICAD_FINALIZE_REAUDIT=1,
     # experiment): the finalize's oracle leg audits BEFORE the final
@@ -10407,6 +10452,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # fronts; a re-grade that raises leaves the summary-only merge in place.
     if final_reconcile and not _ckpt_stop and _SUMMARY_SINK and quick < 2:
         try:
+            if _pe.ENABLED:
+                _pe.phase('final_regrade')
             _rg1069 = _final_regrade(
                 pcb_data, output_file, return_results,
                 locals().get('results_data'), _gui_write_model,
@@ -11627,10 +11674,13 @@ def _guide_plan_retry(args, argv, out_idx, out, bad, board, run_nets) -> dict:
           f"{timeout:.0f} s...", flush=True)
     env = dict(os.environ, KICAD_GUIDE_PLAN_RETRY_CHILD='1')
     rec = {'nets': bad, 'kept': False}
+    if _pe.ENABLED:
+        _pe.child_start('guide_plan_retry', args.input_file)
     try:
         returncode, timed_out = _run_child_group(
             [sys.executable, os.path.abspath(__file__)] + argv, timeout,
-            lambda line: print(f"  [guide retry] {line}", flush=True), env=env)
+            lambda line: (_pe.child_line(line, 'guide_plan_retry')
+                          or print(f"  [guide retry] {line}", flush=True)), env=env)
         rec['exit'] = returncode
         child_out = tmp_stem + '.kicad_pcb'
         if _cancel_file_on():
@@ -11663,6 +11713,8 @@ def _guide_plan_retry(args, argv, out_idx, out, bad, board, run_nets) -> dict:
                 os.remove(p)
             except OSError:
                 pass
+        if _pe.ENABLED:
+            _pe.child_end(out, 'guide_plan_retry_kept' if rec['kept'] else 'guide_plan_retry_dropped')
 
 
 def _retry_plane_cut(args, rc: int) -> int:
@@ -11760,8 +11812,12 @@ def _retry_plane_cut(args, rc: int) -> int:
     lines, held_min, child, timed_out, kept = [], [], None, False, False
     cancelled = False
     returncode = None
+    if _pe.ENABLED:
+        _pe.child_start('plane_cut_retry', args.input_file)
 
     def on_line(line):
+        if _pe.child_line(line, 'plane_cut_retry'):
+            return
         lines.append(line)
         if line.startswith('JSON_SUMMARY_MIN: '):
             held_min.append(line)
@@ -11794,6 +11850,8 @@ def _retry_plane_cut(args, rc: int) -> int:
                 os.remove(p)
             except OSError:
                 pass
+    if _pe.ENABLED:
+        _pe.child_end(out, 'plane_cut_retry_kept' if kept else 'plane_cut_retry_dropped')
     if kept:
         print(f"Plane cut (#277): kept the reversed order: "
               f"{_plane_cut_counts(child)}, against "
@@ -13147,6 +13205,9 @@ For differential pair routing, use route_diff.py:
     _rc857 = _retry_plane_cut(args, _rc857)
     if _guide_stage is not None:
         _rc857 = _finish_guide_plan(args, _rc857, _guide_stage)
+    if _pe.ENABLED and args.output_file and not args.preview:
+        _pe.sync_file(args.output_file, 'final')
+        _pe.phase('done', exit=_rc857)
     if _rc857:
         sys.exit(_rc857)
 
