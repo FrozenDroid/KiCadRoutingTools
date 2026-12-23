@@ -35,7 +35,13 @@ to the plane-fragility cost of the same cell in the default merge
 (`barrier_rows_over_fragility`).
 A route goes round the island when the detour costs less than the crossing,
 and crosses it otherwise. A wall failed every net that had no other way,
-which is common when a caller routes a few nets of a poured board.
+which is common when a caller routes a few nets of a poured board. Three
+places still block the island (`blocking`), because a route across it would
+be undone or would never be compared with a way round: the joined piece the
+cut-pour repair holds (pour_cut_exchange), the base map of a plan
+(plan_together.plan_base; a net it boxes in goes to the priced search), and
+a run with `KICAD_POUR_BARRIER_BLOCK=1`, which awx/route_bus.py sets because
+it throws away a run that cut a pour.
 
 Copper laid off the priced search follows the same order. The pad taps'
 via search tries the sites clear of every barrier first
@@ -387,6 +393,12 @@ def compute_pour_barriers(pcb_data, layers, routed_ids, net_names,
     return barriers, report
 
 
+def blocking(barriers) -> List[dict]:
+    """`barriers` (`config.pour_barriers` entries) marked so that the maps
+    block their cells instead of pricing them."""
+    return [dict(b, block=True) for b in barriers or ()]
+
+
 def install_pour_barriers(config, pcb_data, routed_ids, net_names,
                           given=None):
     """Set `config.pour_barriers` for this run and return the report (None
@@ -403,7 +415,8 @@ def install_pour_barriers(config, pcb_data, routed_ids, net_names,
         return None
     barriers, report = compute_pour_barriers(
         pcb_data, config.layers, routed_ids, net_names, config.grid_step)
-    config.pour_barriers = barriers
+    walls = env_knobs.POUR_BARRIER_BLOCK
+    config.pour_barriers = blocking(barriers) if walls else barriers
     if report is None:
         return None
     for r in report['pours']:
@@ -411,11 +424,13 @@ def install_pour_barriers(config, pcb_data, routed_ids, net_names,
             print(f"Pour guard (#1260): {r['net']} pour on {r['layer']} is "
                   f"outside this run's nets, and no routed net has a pad "
                   f"inside {r['blocked_islands']} of its island(s) "
-                  f"({r['blocked_mm2']} mm^2) -- priced at "
-                  f"{env_knobs.POUR_BARRIER_COST:g} mm per cell on top of the "
-                  f"plane-fragility cost, so a track crosses them where the "
-                  f"detour costs more "
-                  f"(KICAD_POUR_GUARD=0 reverts)")
+                  f"({r['blocked_mm2']} mm^2) -- "
+                  + ("blocked, so no track cuts them "
+                     "(KICAD_POUR_BARRIER_BLOCK=1)" if walls else
+                     f"priced at {env_knobs.POUR_BARRIER_COST:g} mm per cell "
+                     f"on top of the plane-fragility cost, so a track crosses "
+                     f"them where the detour costs more "
+                     f"(KICAD_POUR_GUARD=0 reverts)"))
         left = []
         if r['crossable_islands']:
             left.append(f"{r['crossable_islands']} hold a routed net's "
@@ -428,7 +443,8 @@ def install_pour_barriers(config, pcb_data, routed_ids, net_names,
                   f"islands left crossable -- {'; '.join(left)}")
     if report['source'] == 'zone_outlines' and barriers:
         print(f"Pour guard (#1260): no exact fill ({report['why']}); "
-              f"pricing the zone OUTLINES, which cover more than the fill")
+              f"{'blocking' if walls else 'pricing'} the zone OUTLINES, "
+              f"which cover more than the fill")
     return report
 
 

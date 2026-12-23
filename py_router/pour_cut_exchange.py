@@ -120,10 +120,11 @@ def _stage(board_file, tmpdir, content):
 
 
 def repair_cut_pieces(board_file, links, movable, config, project_from=None, net_clearances_by_name=None,
-                      net_widths_by_name=None, net_ids_by_name=None, log=print) -> dict:
+                      net_widths_by_name=None, net_ids_by_name=None, log=print, cancel_check=None) -> dict:
     """The module's transaction for each poured net among `links` (the oracle's remaining links, [(net name, end,
     end), ...]) -> {'repaired': [net names joined], 'tried': routes tried, 'time': s, 'new_segments', 'new_vias',
-    'removed_segments', 'removed_vias'}. `movable` is movable_copper's map, `config` the oracle's (never mutated)."""
+    'removed_segments', 'removed_vias'}. `movable` is movable_copper's map, `config` the oracle's (never mutated).
+    `cancel_check`: once it gives true, no further route is tried; the repairs already kept stay."""
     from shapely.geometry import LineString, Point, Polygon, box
     from shapely.ops import unary_union
     from kicad_exact_fill import refill_islands_ex
@@ -132,6 +133,7 @@ def repair_cut_pieces(board_file, links, movable, config, project_from=None, net
     from kicad_writer import (generate_segment_sexpr, generate_via_sexpr, remove_segments_from_content,
                               remove_vias_from_content)
     from net_rescue import _net_component_info, _note_rungs, _rejoin_parts
+    from pour_guard import blocking
 
     t0 = time.time()
     out = {'repaired': [], 'whole': [], 'tried': 0, 'time': 0.0, 'new_segments': [], 'new_vias': [],
@@ -227,6 +229,8 @@ def repair_cut_pieces(board_file, links, movable, config, project_from=None, net
                             and any(Point(v.x, v.y).distance(g) <= zone_clr + v.size / 2 + 0.05 for g in geo.values()):
                         score[v.net_id] = score.get(v.net_id, 0.0) + v.size
                 for cid in sorted(score, key=lambda n: (-score[n], n))[:CANDIDATES]:
+                    if cancel_check is not None and cancel_check():
+                        return out
                     cname = pcb.nets[cid].name
                     out['tried'] += 1
                     mseg, mvia = movable[cname]
@@ -274,7 +278,7 @@ def repair_cut_pieces(board_file, links, movable, config, project_from=None, net
                             barriers.append({'net': name, 'layer': layer, 'polygons': polys,
                                              'clearance': zone_clr})
                     cfg = replace(config)
-                    cfg.pour_barriers = list(getattr(config, 'pour_barriers', None) or []) + barriers
+                    cfg.pour_barriers = list(getattr(config, 'pour_barriers', None) or []) + blocking(barriers)
                     cid1 = next(i for i, n in pcb1.nets.items() if n.name == cname)
                     _install(pcb1, cfg, cid1)
                     goal = _quiet(_net_component_info, pcb, cid)[0]

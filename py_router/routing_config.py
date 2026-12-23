@@ -563,7 +563,8 @@ class GridRouteConfig:
     # nets outside the run's scope that no routed net has a terminal inside
     # (pour_guard.install_pour_barriers), each {'net', 'layer', 'polygons',
     # 'clearance'}. build_base_obstacle_map prices their cells
-    # (KICAD_POUR_BARRIER_COST per cell) and blocks nothing. Engine-computed and handed down to nested sub-runs; no CLI
+    # (KICAD_POUR_BARRIER_COST per cell), or blocks them where the entry also
+    # has 'block': True (pour_guard.blocking). Engine-computed and handed down to nested sub-runs; no CLI
     # flag and no GUI control (KICAD_POUR_GUARD=0 reverts). Empty = inert.
     pour_barriers: List[dict] = field(default_factory=list)
     # route.py / route_diff.py --quick LEVEL: 0 routes to ship; 1 is a

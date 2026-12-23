@@ -2322,7 +2322,13 @@ def plan_base(pcb_data, config, planned, net_clearances=None):
     -- with each via stamped at its exact reach, a cell at exactly the reach open (build_base_obstacle_map's
     `via_exact`; the module's text: one reading). plan_routes' `base` and `late_base` are made here."""
     from obstacle_map import build_base_obstacle_map
+    from dataclasses import replace
+    from pour_guard import blocking
     from via_span import obstacle_board
+    if getattr(config, 'pour_barriers', None):
+        # (the plan reads blocked cells and no prices: a pour the run could only cut is held as a wall here, and a
+        # net that finds no way round it is left to the run's own search, which may cross it at its price)
+        config = replace(config, pour_barriers=blocking(config.pour_barriers))
     # (the board the run's own map is built of: under a via span, the copper the span has)
     return build_base_obstacle_map(obstacle_board(pcb_data, config), config, list(planned),
                                    net_clearances=net_clearances, via_exact=True)

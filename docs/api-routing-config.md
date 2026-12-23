@@ -437,6 +437,11 @@ with the fragility field), else the zone outlines. Nested sub-runs
 (reconciliation laps, finalize repairs) inherit the outer run's list through
 the internal `pour_barriers` kwarg. `KICAD_POUR_GUARD=0` turns the guard off;
 `KICAD_POUR_BARRIER_COST=0` keeps the report and the audit but prices nothing.
+Three places block an island instead of pricing it (entries marked `'block'`,
+`pour_guard.blocking`): the joined piece that the cut-pour repair
+(`pour_cut_exchange`) holds while it moves a route, the base map of a
+`KICAD_PLAN_TOGETHER` plan, and a run with `KICAD_POUR_BARRIER_BLOCK=1`, which
+`awx/route_bus.py` sets for its route.py calls.
 The account is in `JSON_SUMMARY.pour_guard`:
 
 ```json
@@ -698,7 +703,7 @@ on the corpus.
 | `edge_floors` | `None` | #1678: `design_rules.EdgeFloors`, each net's edge floor under the board's `.kicad_dru`, installed engine-side by `install_design_rules`. `None` = no rule moves a floor. No CLI flag and no GUI control |
 | `board_edge_declared` | `None` | #1678: what `board_edge_clearance` was before a rule moved it, which the DRC writeback records |
 | `edge_extra_clearance` | `0.0` | #1678: what a map's edge band adds for geometry offset from the routed centreline (a diff pair's members, `net_keepouts.centerline_config`; per layer when the members' half-pitch differs by layer, #1729) |
-| `pour_barriers` | `[]` | #1260: the fill islands of out-of-scope zone nets this run could only cut, `[{net, layer, polygons, clearance}]`, installed by `pour_guard.install_pour_barriers` and priced by `build_base_obstacle_map` and the run's `track_proximity_cache` as a per-cell cost (see "Pour guard (#1260)" above). Engine-computed and inherited by nested sub-runs; no CLI flag and no GUI control (`KICAD_POUR_GUARD=0` reverts). Empty = inert |
+| `pour_barriers` | `[]` | #1260: the fill islands of out-of-scope zone nets this run could only cut, `[{net, layer, polygons, clearance}]` and `block` on one that is a wall, installed by `pour_guard.install_pour_barriers` and priced by `build_base_obstacle_map` and the run's `track_proximity_cache` as a per-cell cost (see "Pour guard (#1260)" above). Engine-computed and inherited by nested sub-runs; no CLI flag and no GUI control (`KICAD_POUR_GUARD=0` reverts). Empty = inert |
 | `same_net_pad_clearance` | `-1.0` | #581: edge-to-edge clearance between **every placed via** and **same-net SMD pads**. `> 0` forbids via-in-pad globally (routing/tap/rescue via placement blocks same-net SMD pads at this clearance; pad-centre swap vias are declined; the #189 in-pad rescue is disabled; the sub-grid via nudge honors it; BGA under-pad escapes run dog-bone, QFN refuses via-in-pad). #962: `> 0` also keeps vias out of the net's solder-paste OPENINGS at the same clearance -- graphic and paste-only openings, and pad openings larger than their pad -- in the routing, plane-via, nudge and seal-hint paths (the fanouts keep their own via-in-pad rules). #2063: the plane step's thermal via array under an exposed pad is exempt from that one pad's keep-out, not from its paste openings or any other pad's keep-out. `-1` **and** `0` preserve pre-#581 behavior exactly (0 keeps only its legacy meaning where `route_planes` passes it explicitly into its stitching via maps). Set from `--same-net-pad-clearance` (planes/route/route_diff/fanout/repair) or auto-read from the persisted `.kicad_pro` record (`kicad_routing_tools.same_net_pad_clearance`); an active flag value is persisted so later chain steps inherit it |
 | `net_clearances` | `{}` | `{net_id: class_clearance_mm}` — per-net **net-class** clearance for KiCad's cross-class rule (see below) |
 | `net_clearance_floor` | `None` | Routing-side floor (max class clearance among the nets being routed this call); set by `set_net_clearances()` |

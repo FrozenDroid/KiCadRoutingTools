@@ -3030,7 +3030,8 @@ def _router_step(board, step_out, step_json, code, sj, grp, router, k, inproc, l
         the board as it came where route.py writes none"""
         t = time.time()
         rc = wr.run([checker('route.py'), inp, out, '--nets', *net_patterns(sorted(which), keys), *args,
-                     '--json-out', os.path.join(work, f'{tag}.json')], {**awx_settings.environ(), **(env or {})},
+                     '--json-out', os.path.join(work, f'{tag}.json')],
+                    {**awx_settings.environ(), 'KICAD_POUR_BARRIER_BLOCK': '1', **(env or {})},
                     log_path=os.path.join(work, f'{tag}.log'), own_process=True)[0]
         secs['route'] += time.time() - t
         if not os.path.isfile(out):

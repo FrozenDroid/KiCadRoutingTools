@@ -187,13 +187,18 @@ class _RungPassStampProxy:
     (``is_via_blocked_rung``) and which is never cleared. A via cell the
     parent holds statically is then blocked at every rung already, so the
     via adds below leave it out of this map -- same answer at every rung, far
-    fewer refcounted rows."""
+    fewer refcounted rows. ``_block_pour_barriers`` also skips island
+    interiors outright (``parent_static_covers``)."""
     __slots__ = ("_real", "parent_static", "offered")
 
     def __init__(self, real, parent_static=None):
         object.__setattr__(self, "_real", real)
         object.__setattr__(self, "parent_static", parent_static)
         object.__setattr__(self, "offered", [0])   # via rows offered, filtered or not
+
+    @property
+    def parent_static_covers(self):
+        return self.parent_static is not None
 
     def _uncovered(self, vias):
         a = np.asarray(vias, dtype=np.int32).reshape(-1, 2)
@@ -2367,11 +2372,13 @@ def pour_barrier_cost_rows(pcb_data: PCBData, config: GridRouteConfig,
     zone's clearance). The cost is the same everywhere in the island, so a
     path pays for every cell it runs through the pour, which is the copper
     the refill loses round the track. Boundary cells resolve open, as the
-    rule-area stamp does. Empty when the run has no barrier or the cost is
+    rule-area stamp does. An entry marked 'block' is left out
+    (_block_pour_barriers). Empty when the run has no barrier or the cost is
     0."""
     from pour_guard import barrier_cell_cost
     empty = np.empty((0, 4), dtype=np.int32)
-    barriers = getattr(config, 'pour_barriers', None)
+    barriers = [b for b in getattr(config, 'pour_barriers', None) or ()
+                if not b.get('block')]
     cost = barrier_cell_cost(config)
     if not barriers or cost <= 0:
         return empty
@@ -2412,22 +2419,84 @@ def pour_barrier_cost_rows(pcb_data: PCBData, config: GridRouteConfig,
     return np.unique(out, axis=0)
 
 
+def _block_pour_barriers(obstacles: GridObstacleMap, pcb_data: PCBData,
+                         config: GridRouteConfig,
+                         extra_clearance: float = 0.0,
+                         obstacle_clearance=None):
+    """Block tracks and vias on the `config.pour_barriers` entries marked
+    'block' (#1260).
+
+    Each is stamped like the copper it is: track cells within half a
+    track width plus the clearance of the fill, and via cells within half a
+    via plus the clearance, on the island's layer, at the larger of the pair
+    clearance and the zone's own clearance (KiCad grades the written fill
+    against the zone's clearance)."""
+    barriers = [b for b in getattr(config, 'pour_barriers', None) or ()
+                if b.get('block')]
+    if not barriers:
+        return
+    name_to_id = {n.name: nid for nid, n in pcb_data.nets.items()}
+    coord = GridCoord(config.grid_step)
+    layer_map = build_layer_map(config.layers)
+    clip = getattr(pcb_data.board_info, 'board_bounds', None)
+    # A #530 rung sub-build whose parent holds these islands in the static
+    # bitmap: the interior is via-blocked at every rung already, so only the
+    # edge band (which grows with the rung's via) is stamped. The interiors of
+    # large pours were tens of millions of refcounted rows (~250 s and GBs of
+    # RAM on a 6-layer 192x124 mm board at a 0.025 mm grid).
+    band_only = bool(getattr(obstacles, 'parent_static_covers', False))
+    for b in barriers:
+        li = layer_map.get(b.get('layer'))
+        if li is None:
+            continue
+        nid = name_to_id.get(b.get('net'))
+        pair = (obstacle_clearance(nid)
+                if obstacle_clearance is not None and nid is not None
+                else config.clearance)
+        clear = max(pair, b.get('clearance') or 0.0) + extra_clearance
+        # the track band on the island's layer takes that layer's extra (#1729)
+        track_clear = (max(pair, b.get('clearance') or 0.0)
+                       + extra_on_layer(extra_clearance, b.get('layer'))
+                       + config.track_width / 2)
+        via_clear = clear + config.via_size / 2
+        margin = max(track_clear, via_clear) + coord.grid_step
+        for poly in b.get('polygons') or []:
+            gx_lo, gy_lo, nx, _ny, inside, edge_dist = _rasterize_polygon_box(
+                poly, coord, margin, clip_bounds=clip)
+            if inside is None:
+                continue
+            # Boundary cells resolve OPEN, as the rule-area stamp does.
+            track_mask = inside | (edge_dist < track_clear - GRID_TIE_EPS)
+            via_mask = inside | (edge_dist < via_clear - GRID_TIE_EPS)
+            if band_only:
+                obstacles.offered[0] += int(np.count_nonzero(inside))
+                via_mask = via_mask & ~inside
+            if track_mask.any():
+                t_gx, t_gy = _box_masked_cells(gx_lo, gy_lo, nx, track_mask)
+                _block_cells_sel(obstacles, t_gx, t_gy, [li])
+            if via_mask.any():
+                v_gx, v_gy = _box_masked_cells(gx_lo, gy_lo, nx, via_mask)
+                obstacles.add_blocked_vias_batch(np.column_stack([v_gx, v_gy]))
+
+
 def add_pour_barrier_obstacles(obstacles: GridObstacleMap, pcb_data: PCBData,
                                config: GridRouteConfig,
                                extra_clearance: float = 0.0,
                                obstacle_clearance=None):
-    """Price the pour islands this run could only cut (#1260) on this map.
+    """Price the pour islands this run could only cut (#1260) on this map,
+    and block those marked 'block' (_block_pour_barriers).
 
     Stamps `pour_barrier_cost_rows` as layer proximity costs, so a route may
-    still cross an island when every other way costs more, and blocks
-    nothing. The rows stay on a map no per-net prepare clears (the pad taps'
-    own maps); a prepare that clears them merges them again from the run's
+    still cross a priced island when every other way costs more. The rows
+    stay on a map no per-net prepare clears (the pad taps' own maps); a prepare that clears them merges them again from the run's
     track_proximity_cache, where batch_route publishes the same rows. A #530
-    via-rung sub-build is left alone, since only its via cells are read.
+    via-rung sub-build gets no prices, since only its via cells are read.
 
     Not filtered by the map's `nets_to_route`: the zone nets of a run's
     pours are always in it (tap relocation caches them per net), and the
     list already holds only nets the run does not route."""
+    _block_pour_barriers(obstacles, pcb_data, config, extra_clearance,
+                         obstacle_clearance)
     if isinstance(obstacles, _RungPassStampProxy):
         return
     rows = pour_barrier_cost_rows(pcb_data, config, extra_clearance,

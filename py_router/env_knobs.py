@@ -287,6 +287,10 @@ def refresh() -> None:
     g['POUR_GUARD'] = _s('KICAD_POUR_GUARD', '1') != '0'
     # ...and that cost, in mm-equivalent per grid cell of the island.
     g['POUR_BARRIER_COST'] = _f('KICAD_POUR_BARRIER_COST', 0.5)
+    # ...or '1' blocks such an island instead, so a net with no other way
+    # stays open: for a caller that throws away a run that cut a pour
+    # (awx/route_bus.py).
+    g['POUR_BARRIER_BLOCK'] = _truthy('KICAD_POUR_BARRIER_BLOCK')
     g['PLANE_PARTIAL_RESTORE'] = _s('KICAD_PLANE_PARTIAL_RESTORE') == '1'
     g['DUMP_BATCH_KWARGS_CONTINUE'] = _s('KICAD_DUMP_BATCH_KWARGS_CONTINUE') == '1'
     # #530 replay compatibility: read --clearance the pre-#530 way (#439), as a

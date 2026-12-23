@@ -5593,8 +5593,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # Interleaved connector rows (interleave_escape.py): where two nets' pads
     # alternate in one row (USB-C D+/D-), the row is planned and its copper
     # laid here: after the pour barriers and the net widths are set, which
-    # the plan is held to, and before the base map build, so every map sees
-    # the copper.
+    # the plan is held to, and before the run's base map build, so the run's
+    # maps see the copper (a KICAD_PLAN_TOGETHER plan is made before it).
     from interleave_escape import escape_interleaved_rows
     escape_interleaved_rows(pcb_data, config, list(single_ended_nets),
                             all_swap_vias, all_swap_segments, verbose=verbose)
@@ -9538,7 +9538,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                             net_clearances_by_name=_ncbn9,
                             net_widths_by_name=_wbn9,
                             net_ids_by_name=oracle_net_ids_by_name(
-                                pcb_data.nets))
+                                pcb_data.nets),
+                            cancel_check=cancel_check)
                         if _cut9['tried']:
                             summary['pour_cut_exchange'] = {
                                 k: _cut9[k] for k in ('repaired', 'tried',
