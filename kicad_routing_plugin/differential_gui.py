@@ -28,7 +28,7 @@ for _sib in ('py_placer', 'py_tools'):
 
 import routing_defaults as defaults
 from kicad_parser import mm_to_iu
-from keep_away import split_keep_away_specs
+from keep_away_specs import split_keep_away_specs
 from .gui_utils import StdoutRedirector, board_minima_from_live
 
 
@@ -660,6 +660,9 @@ class DifferentialTab(wx.Panel):
             "the N member's pads are its pads on the same two parts, unless it "
             "is named too (N_NET=REF.PAD:REF.PAD), as a pair whose members end "
             "on different parts must be. "
+            "With AC-coupled end-to-end matching, give lanes for the entire "
+            "chain, keep a named AC lane out of Polarity swap nets, and a "
+            "binding skew rule keeps the entire chain on total copper. "
             "Needs intra-pair matching; a pair a .kicad_dru skew rule binds is "
             "matched on total copper, as KiCad grades the rule. "
             "Empty: total copper, as KiCad's skew DRC measures.")
@@ -897,6 +900,8 @@ class DifferentialTab(wx.Panel):
             return
 
         routing_config = self.get_routing_config()
+        # The shared "Move copper text" box, read where the apply can see it.
+        self._move_copper_text = routing_config.get('move_copper_text', True)
         if not routing_config.get('layers'):
             wx.MessageBox(
                 "Please select at least one layer on the Basic tab.",
@@ -954,6 +959,9 @@ class DifferentialTab(wx.Panel):
 
         # Run routing in a thread
         import threading
+        # (no App Nap while it runs: app_nap; ended in _on_routing_complete)
+        from . import app_nap
+        app_nap.hold(self, 'KiCad Routing Tools: differential pairs')
         self._routing_thread = threading.Thread(
             target=self._run_diff_routing,
             args=(config, net_names),
@@ -969,10 +977,11 @@ class DifferentialTab(wx.Panel):
         if total > 0:
             # Range first, then a clamped value (#1751): wx asserts on a
             # position past the range.
+            from .gui_utils import progress_view
+            pct, text = progress_view(current, total, step_name)
             self.progress_bar.SetRange(100)
-            self.progress_bar.SetValue(
-                max(0, min(100, int(100 * current / total))))
-            self.status_text.SetLabel(f"{step_name} ({current}/{total})")
+            self.progress_bar.SetValue(pct)
+            self.status_text.SetLabel(text)
         else:
             # Setup phase - no count, just show the step name
             self.progress_bar.Pulse()
@@ -1141,10 +1150,6 @@ class DifferentialTab(wx.Panel):
                 bus_enabled=config.get('bus_enabled', False),
                 bus_detection_radius=config.get('bus_detection_radius',
                                                 defaults.BUS_DETECTION_RADIUS),
-                bus_attraction_radius=config.get('bus_attraction_radius',
-                                                 defaults.BUS_ATTRACTION_RADIUS),
-                bus_attraction_bonus=config.get('bus_attraction_bonus',
-                                                defaults.BUS_ATTRACTION_BONUS),
                 bus_min_nets=config.get('bus_min_nets', defaults.BUS_MIN_NETS),
                 stub_proximity_radius=config.get('stub_proximity_radius', 2.0),
                 stub_proximity_cost=config.get('stub_proximity_cost', 0.2),
@@ -1232,6 +1237,9 @@ class DifferentialTab(wx.Panel):
             # Check if cancel was requested
             if self._cancel_requested:
                 self.status_text.SetLabel("Cancelling... (waiting for current operation)")
+            else:
+                from .gui_utils import tick_stage_clock
+                tick_stage_clock(self, self.status_text)
             # Still running, poll again
             wx.CallLater(100, self._poll_routing)
         else:
@@ -1252,6 +1260,8 @@ class DifferentialTab(wx.Panel):
             with redirect_prints_to_log(self.append_log):
                 self._on_routing_complete_body()
         finally:
+            from . import app_nap
+            app_nap.release(self)
             self.route_btn.Enable()
             self.cancel_btn.SetLabel("Close")
 
@@ -1414,6 +1424,12 @@ class DifferentialTab(wx.Panel):
         # assuming these swaps, so skipping them leaves shorts at swapped pads
         apply_swaps_to_board(board, results_data)
 
+        # Board text and copper graphics off copper, as route_diff.py's writer
+        # (output_writer.write_routed_output) does.
+        from .gui_utils import move_copper_off_copper_board
+        move_copper_off_copper_board(
+            board, move_text=getattr(self, '_move_copper_text', True))
+
         tracks_added = 0
         vias_added = 0
         tracks_removed = 0
@@ -1503,7 +1519,7 @@ class DifferentialTab(wx.Panel):
         cfg = getattr(self, "_diff_drc_config", None)
         if tracks_added > 0 and cfg and cfg.get('fix_drc_settings', True):
             try:
-                from fix_kicad_drc_settings import (compute_targets, severity_plan,
+                from fix_kicad_drc_settings import (compute_targets, live_min_clearance, severity_plan,
                                                     apply_targets_to_board, fab_edge_floor)
                 # Grade at the smallest clearance any step actually routed at, like the CLI.
                 import clearance_ledger
@@ -1527,7 +1543,9 @@ class DifferentialTab(wx.Panel):
                     via_drill=cfg.get('via_drill'),
                     fab_edge=fab_edge_floor(),
                     # #530: caps min_clearance at the smallest pad override
-                    minima=board_minima_from_live(board))
+                    minima=board_minima_from_live(board),
+                    # #2244: overrides floor at the live rule, as KiCad's
+                    override_floor=live_min_clearance(board))
                 # #441: record the coupling gap at >= clearance, matching the gap
                 # the engine actually routed to (batch_route_diff_pairs floors gap
                 # up to clearance because KiCad grades P<->N coupling under the plain

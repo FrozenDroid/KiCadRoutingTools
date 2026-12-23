@@ -126,7 +126,10 @@ def sink_summary(summary: Dict) -> None:
 
 
 #: The keys of `design_rules` that come from one run's config, not the ledger
-DESIGN_RULES_PER_RUN = ('unsupported_rules', 'scoped_clearance', 'kicad_refuses_file')
+#: (`held_open`: the custom rules its descents were held at, for the nets it
+#: left open)
+DESIGN_RULES_PER_RUN = ('unsupported_rules', 'scoped_clearance', 'kicad_refuses_file',
+                        'held_open')
 #: The keys of `design_rules` that grade a step's OWN copper against the
 #: board's rules (`design_rules.disclose_step_rules`). Each summary grades the
 #: copper its own pass laid, so a re-stamp of the ledger keeps them; the
@@ -499,6 +502,41 @@ def merge_summaries(summaries: List[Dict], aborted: bool = False,
     if gate:
         merged['multipoint_pads_total'] = (
             merged.get('multipoint_pads_total', 0) + len(gate))
+    return merged
+
+
+def apply_unregraded_tally(merged: Optional[Dict], summaries: List[Dict]):
+    """The merged tally of a run whose final re-grade was DEFERRED
+    (--defer-audits), in place: what its summaries say between them, with no
+    board read.
+
+    The fallback failure state is the LAST summary's, and after a
+    reconciliation lap that summary counts only the lap's own nets: a step
+    that routed 111 nets and retried 3 read `successful: 0`. Here the routed
+    nets are every net a summary routed, less those the merged failure state
+    still names, and the multipoint pad totals are the first pass's, less the
+    pads still named failed. The failure lists themselves are left as merged.
+    Still a claim, not a grade: the step's `deferred_audits` says so.
+    """
+    if not merged or len(summaries) < 2:
+        return merged
+    broken = (set(merged.get('failed_single') or [])
+              | set(merged.get('open_single') or [])
+              | {_fm_name(d) for d in (merged.get('failed_multipoint') or [])})
+    routed: List[str] = []
+    for s in summaries:
+        for n in s.get('routed_single') or []:
+            if n not in broken and n not in routed:
+                routed.append(n)
+    merged['routed_single'] = routed
+    merged['successful'] = len(routed)
+    first = summaries[0]
+    if 'multipoint_pads_total' in first:
+        off = sum(len(d.get('failed_pads') or ()) for d in
+                  (merged.get('failed_multipoint') or []) if isinstance(d, dict))
+        merged['multipoint_pads_total'] = first['multipoint_pads_total']
+        merged['multipoint_pads_connected'] = max(
+            0, first['multipoint_pads_total'] - off)
     return merged
 
 

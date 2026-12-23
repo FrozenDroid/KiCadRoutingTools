@@ -193,6 +193,15 @@ class GridRouteConfig:
     # terminals legitimately overlap future nets' copper. Set only on the
     # global plan's replace() clone; never on a config that emits copper.
     plan_probe: bool = False
+    # A search whose answer is the path alone (a rescue window's, where the
+    # failed search's frontier and iteration counts decide nothing): when
+    # both probes run to their budget, it first searches from the side with
+    # fewer seeds and answers no route outright if that search runs out of
+    # states, which neither full search could then change
+    # (single_ended_routing._probe_route_with_frontier_once). Set by the net
+    # rescue on its rungs' route calls; never on a search whose frontier
+    # feeds rip-up.
+    island_first: bool = False
     turn_cost: int = 1000  # Penalty for direction changes (encourages straighter paths)
     # BGA exclusion zones (auto-detected from PCB) - vias blocked inside these areas
     bga_exclusion_zones: List[Tuple[float, float, float, float]] = field(default_factory=list)
@@ -242,6 +251,10 @@ class GridRouteConfig:
     # blocking_analysis.rank_blockers / mincut_probe_order):
     # count | near-target | bidir | mincut
     ripup_blocker_select: str = 'count'
+    # --net-priority: {net_id: priority}. A higher priority routes earlier
+    # (net_ordering.order_by_priority) and is ripped later
+    # (blocking_analysis.rank_blockers); absent = 0. Rip-up stays on.
+    net_priorities: Dict[int, int] = field(default_factory=dict)
     max_setback_angle: float = 45.0  # Maximum angle (degrees) for setback position search
     track_proximity_distance: float = 2.0  # mm - radius around routed tracks to penalize (same layer)
     stub_layer_swap: bool = True  # Enable stub layer switching optimization
@@ -457,8 +470,12 @@ class GridRouteConfig:
     bus_enabled: bool = False  # Enable bus detection and routing
     bus_detection_radius: float = 5.0  # mm - max endpoint distance to form bus
     bus_min_nets: int = 2  # Minimum nets to form a bus
-    bus_attraction_radius: float = 5.0  # mm - attraction radius from neighbor track
-    bus_attraction_bonus: int = 5000  # Cost bonus for staying near neighbor
+    # A bus member's lane is free this far (mm) about the group's corridor, per net:
+    # half the bus's own width (lane_price.record_bus_lane_free). A FIELD, not an
+    # attribute set on the config, so every replace() clone carries it -- a net's
+    # own via geometry (#530) or layer costs route it on such a clone. Engine-
+    # computed under --bus; no CLI flag, no GUI control. Empty = the default width.
+    lane_free_mm: Dict[int, float] = field(default_factory=dict)
     # Guide corridor - route selected nets through a user-drawn polyline (issue #7)
     guide_corridor_enabled: bool = False  # Steer routed nets along a drawn guide path
     guide_corridor_layer: str = "User.1"  # User layer the guide polyline is drawn on
@@ -571,24 +588,53 @@ class GridRouteConfig:
         v = self.net_via_sizes.get(net_id) if self.net_via_sizes else None
         return (float(v[0]), float(v[1])) if v else (self.via_size, self.via_drill)
 
+    def custom_track_min(self, net_id: int, layer: Optional[str] = None
+                         ) -> Tuple[Optional[float], Optional[str]]:
+        """(the track_width minimum a CUSTOM rule -- the board's .kicad_dru --
+        sets for ``net_id`` on ``layer``, at KiCad's value, and that rule's
+        name), (None, None) when no custom rule sets one. With no ``layer``,
+        the strictest over the run's layers. A Board Setup minimum or a net
+        class sets none: those stay soft. Cached per (rules, net, layer)."""
+        rules = self.rules
+        if rules is None or not getattr(rules, 'rules', None):
+            return None, None
+        cache = self.__dict__.get('_custom_track_min_cache')
+        if cache is None or cache.get('_rules') is not rules:
+            cache = {'_rules': rules}
+            self.__dict__['_custom_track_min_cache'] = cache
+        key = (net_id, layer)
+        if key not in cache:
+            best = (None, None)
+            for l in ([layer] if layer is not None else list(self.layers or ())):
+                try:
+                    c = rules.resolve('track_width', rules.item_for_net(net_id, 'track', l),
+                                      None, l)
+                except Exception:                              # noqa: BLE001
+                    continue
+                v = c.kicad_min if c.fab_bound else c.min
+                if c.min_rule is not None and v and (best[0] is None or v > best[0]):
+                    best = (float(v), c.min_rule)
+            cache[key] = best
+        return cache[key]
+
     def rule_floors(self, net_id: int, layer: Optional[str] = None) -> Dict[str, float]:
         """The .kicad_dru / Board Setup size minimums that bind ``net_id`` (on
         ``layer`` when given), in fab_tiers FLOOR_KEYS vocabulary, for the
         descent sites: a rescue may narrow a track or shrink a via only down
-        to these under ``--escalation board``. Empty when the board declares
-        none, or under ``--escalation fab`` (which may go below them)."""
+        to these. Under ``--escalation board`` every minimum the board
+        declares; under ``--escalation fab`` the board's CUSTOM rules (its
+        .kicad_dru) only, which no descent goes below, while a Board Setup
+        minimum or a net class size stays soft. Empty when nothing binds."""
         out = {}
-        # #1676: a via rule binds this net under every policy that may descend.
-        # Under `board` a rung may not go below it; under `fab` it may, last,
-        # and `first_*` asks only that the ladder's first choice meets it
-        # (fab_tiers.escalation_rungs).
+        # #1676: a via rule binds this net under every policy that may descend:
+        # no rung of the ladder goes below it (fab_tiers.escalation_rungs).
         rules_v = self.rules
         if rules_v is not None and getattr(rules_v, 'dru_path', '') and hasattr(rules_v, 'via_floors'):
             try:
                 from fab_tiers import get_escalation_policy
                 _vf = rules_v.via_floors(net_id)
                 if _vf and get_escalation_policy()[0] == 'fab':
-                    out.update({'first_' + k: v for k, v in _vf.items()})
+                    out.update({'rule_' + k: v for k, v in _vf.items()})
                 elif _vf and 'annular' in _vf:
                     out['annular'] = _vf['annular']
             except Exception:                                  # noqa: BLE001
@@ -607,6 +653,10 @@ class GridRouteConfig:
         try:
             from fab_tiers import get_escalation_policy
             if get_escalation_policy()[0] == 'fab':
+                # the custom track_width rule holds every descent
+                tw, _rule = self.custom_track_min(net_id, layer)
+                if tw:
+                    out['track_width'] = tw
                 return out
         except Exception:                                      # noqa: BLE001
             return out
@@ -631,9 +681,11 @@ class GridRouteConfig:
         width-preserving re-routes (reconciliation, plane-repair reconnect,
         rip victims) feed a net's dominant routed width through it: a net
         whose rule is 0.18 mm outside and 0.102 mm inside came back at 0.102
-        on B.Cu. A rule is a DRC constraint, so no scalar may leave it. The
-        minimum is skipped under --escalation fab (as rule_floors does); the
-        maximum always binds. No rules: ``w`` unchanged."""
+        on B.Cu. A rule is a DRC constraint, so no scalar may leave it. Under
+        --escalation fab the minimum binds only where a custom rule (the
+        .kicad_dru) sets it, a Board Setup minimum staying soft (as
+        rule_floors does); the maximum always binds. No rules: ``w``
+        unchanged."""
         rules = self.rules
         if rules is None or not (getattr(rules, 'rules', None)
                                  or getattr(rules, 'board_min', None)):
@@ -659,7 +711,7 @@ class GridRouteConfig:
                 lo = c.kicad_min if c.fab_bound else c.min
                 hi = c.max
                 if policy == 'fab':
-                    lo = None
+                    lo = lo if c.min_rule is not None else None
             except Exception:                                  # noqa: BLE001
                 pass
             cache[key] = (lo, hi)
@@ -1215,7 +1267,8 @@ class GridRouteConfig:
            does not list falls through to the next rung.
         3. Per-net netclass width (net_track_widths) -- the net's OWN class width,
            EXACTLY (may be narrower than the global track_width); floored at the fab
-           minimum by the caller. Only populated when --track-width was omitted.
+           minimum by the caller. Only populated when --track-width was omitted,
+           or with --class-track-widths.
         4. Per-net COPLANAR impedance width (coplanar_layer_widths, #486) -- the
            net was declared to run through a ground pour, so its width comes
            from the CPW-over-ground model rather than microstrip.
@@ -1338,7 +1391,7 @@ class GridRouteConfig:
 
     def scaled_cell_units(self, units: float) -> int:
         """Per-cell cost knobs in raw units calibrated at REFERENCE_GRID_STEP
-        (e.g. bus_attraction_bonus). soft-knobs B5: constant per cell -- the
+        (e.g. a proximity cost). soft-knobs B5: constant per cell -- the
         old (grid_step/REFERENCE) factor broke relative strength vs the move
         cost at non-reference grids. Identical at 0.1."""
         return int(units)

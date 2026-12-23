@@ -68,6 +68,29 @@ def _pattern_names_a_net(pattern: str, known: frozenset) -> bool:
     return '/' not in pattern and any(_leaf(n) == pattern for n in known)
 
 
+def named_net(pattern: str, net_names) -> Optional[str]:
+    """The ONE net a literal pattern with no path names on a board whose net
+    names are `net_names`: the net of exactly that name -- or None, when the
+    pattern holds '*' or '?', carries a path, or names no net whole.
+
+    Two nets may end in one name: a global label ENABLE and a sheet's
+    TEST/ENABLE, GND and a sheet-local /Expansion/GND that is a separate
+    two-pad net. The name selects the net it IS; only a name no net carries
+    whole takes every sheet's net ending in it (net_pattern_matches, #493:
+    'GND' for /GND and /Analog/GND). A net with a path is named exactly by
+    its full name already."""
+    if not net_names or '/' in pattern:
+        return None
+    # literal_net_pattern's spelling of a name ('D[[]3]' for D[3]) is that
+    # name: the fanouts and route_diff hand names on so
+    bare = _GLOB_ESCAPE.sub('', pattern)
+    if '*' in bare or '?' in bare:
+        return None
+    if '[' not in bare:
+        pattern = _GLOB_ESCAPE.sub(r'\1', pattern)
+    return pattern if pattern in net_names else None
+
+
 def net_pattern_matches(net_name: str, pattern: str,
                         known_net_names=None) -> bool:
     """Match one net name against one fnmatch pattern, sheet-path aware (#493).
@@ -96,17 +119,28 @@ def net_pattern_matches(net_name: str, pattern: str,
     pattern that DOES carry a path ('/GND', '/Sheet/*') is taken literally and
     only ever full-matched, so an explicit spelling stays exact.
 
+    With the board's net names (`net_names`), a LITERAL with no path that is a
+    net's whole name names that net alone (named_net): 'ENABLE' is the global
+    label ENABLE and never the sheet's TEST/ENABLE, 'GND' never also a
+    sheet-local /Expansion/GND that is a separate net. Every caller that has
+    the board passes them.
+
         net_pattern_matches('/GND', 'GND')                  -> True
         net_pattern_matches('/Analog/GND', 'GND')           -> True
         net_pattern_matches('/GND_A', 'GND')                -> False
         net_pattern_matches('/GND', '/GND')                 -> True
         net_pattern_matches('/Analog/GND', '/GND')          -> False  (path given)
+        net_pattern_matches('/Expansion/GND', 'GND', {'GND', '/Expansion/GND'})
+                                                            -> False  (GND is it)
 
     Case-SENSITIVE on every platform (#1208), as netclass membership is
     (`list_nets`): plain `fnmatch.fnmatch` applies `os.path.normcase`, which
     case-folds on Windows only, so `/*PCIE*` selected `/PCIe-M2/FB` there and
     nowhere else.
     """
+    one = named_net(pattern, known_net_names)
+    if one is not None:
+        return net_name == one
     unqualified = '/' not in pattern and '/' in net_name
     if net_name == pattern or (unqualified and _leaf(net_name) == pattern):
         return True
@@ -123,7 +157,32 @@ def net_pattern_matches(net_name: str, pattern: str,
     return False
 
 
-def matches_net_filter(net_name: str, patterns: List[str]) -> bool:
+def short_net_names(pcb_data) -> Dict[str, str]:
+    """{net name: its short name} for every named net of the board: the name's
+    last path part -- the sheet path off -- where no other net's name ends in
+    that part, else the name whole. Two nets never share a short name: ENABLE
+    and TEST/ENABLE are each named in full, as /IO1/RESET and /MCU/RESET are,
+    while a /DDR3/SDQ5 alone of its kind is SDQ5. The ONE rule for a net named
+    short -- a log line, a plan's key, the whole route's lanes (awx
+    coherent_nets.net_keys)."""
+    from collections import Counter
+    names = [n.name for n in pcb_data.nets.values() if n.name]
+    last = Counter(n.split('/')[-1] for n in names)
+    return {n: n.split('/')[-1] if last[n.split('/')[-1]] == 1 else n for n in names}
+
+
+#: literal_net_pattern's escape of one glob character ('[[]', '[*]', '[?]')
+_GLOB_ESCAPE = re.compile(r'\[([*?\[])\]')
+
+
+def literal_net_pattern(name: str) -> str:
+    """A net's name as a pattern that matches that name alone: a glob
+    character in it bracketed ('DATA[0]' -> 'DATA[[]0]'), so a name handed
+    on to a pattern channel (--power-nets, --nets) never reads as a glob."""
+    return re.sub(r'([*?\[])', r'[\1]', name)
+
+
+def matches_net_filter(net_name: str, patterns: List[str], net_names=None) -> bool:
     """
     Check if a net name matches a list of filter patterns.
 
@@ -148,6 +207,8 @@ def matches_net_filter(net_name: str, patterns: List[str]) -> bool:
     Args:
         net_name: The net name to check
         patterns: List of patterns (may include wildcards and ! prefix for exclusion)
+        net_names: The board's net names (board_net_names), so a literal names
+            the net it is and not its namesakes on other sheets (named_net)
 
     Returns:
         True if the net should be included, False otherwise
@@ -162,13 +223,13 @@ def matches_net_filter(net_name: str, patterns: List[str]) -> bool:
     # Check exclusion first: if net matches any exclude pattern, reject it
     if exclude_patterns:
         for pattern in exclude_patterns:
-            if net_pattern_matches(net_name, pattern):
+            if net_pattern_matches(net_name, pattern, net_names):
                 return False
 
     # Check inclusion: if there are include patterns, must match at least one
     if include_patterns:
         for pattern in include_patterns:
-            if net_pattern_matches(net_name, pattern):
+            if net_pattern_matches(net_name, pattern, net_names):
                 return True
         return False  # Has include patterns but didn't match any
 
@@ -201,7 +262,7 @@ def account_net_patterns(patterns, pcb_data):
         inc = split_net_patterns([p], known)[0]
         if not inc:
             continue
-        hit = [n for n in names if net_pattern_matches(n, inc[0])]
+        hit = [n for n in names if net_pattern_matches(n, inc[0], known)]
         if hit:
             matched[p] = hit
         else:
@@ -1323,9 +1384,18 @@ def pin_pair_path_length(pcb_data: PCBData, net_id: int,
     meet: a track end inside the pad or whose round end touches it, the
     centre of a via whose copper overlaps it, or -- for two passed pads whose
     copper touches -- the other pad's centre. Changing layer in a drilled
-    pad's barrel costs nothing, as in an end pad. The two end pads stay
-    free, and so does a pad whose copper touches one of them (#1629: one
-    terminal with it, such as a module's overlapping twin of that pad). A
+    pad's barrel costs nothing, as in an end pad. The two end pads, and a
+    pad whose copper touches one of them (#1629: one terminal with it, such
+    as a module's overlapping twin of that pad), are joined free where a
+    run of track ENDS in or on them -- a track end, or a branch point where
+    three or more pieces meet -- the run measured as drawn, as KiCad
+    measures a run to its end. A node where a run only goes on (two pieces:
+    a joint or a bend) is charged its straight distance to the pad's
+    centre, and a run is cut where it crosses their outline: the hop KiCad
+    measures for a run that ends at the pad's anchor (#2224). So where a
+    run's segments are split does not change its length; a joint on an end
+    pad's edge or inside it used to be joined free, and one straight lane
+    read 10, 9 or 8 mm. A
     length the track copper alone gives is returned as it was: the other
     pads are not attached then, so a pad's centre is never a short cut for
     it.
@@ -1351,7 +1421,8 @@ def _pin_pair_walk(pcb_data: PCBData, net_id: int, pad_a: Pad, pad_b: Pad,
     with the pads in `passed` attached as pads a walk only passes; None when
     nothing joins the two."""
     graph = _net_track_graph(pcb_data, net_id, [pad_a, pad_b] + list(passed),
-                             tolerance, through=frozenset(id(p) for p in passed))
+                             tolerance, through=frozenset(id(p) for p in passed),
+                             charge_end_joints=True)
     if graph is None:
         return None
     adjacency, pad_nodes = graph
@@ -1942,7 +2013,7 @@ def _segment_crossings(segments) -> Dict[int, List[Tuple[float, float]]]:
 
 def _net_track_graph(pcb_data: PCBData, net_id: int, pads,
                      tolerance: float = 0.02, detail: Optional[dict] = None,
-                     through=frozenset()):
+                     through=frozenset(), charge_end_joints: bool = False):
     """(adjacency, pad_nodes) over ONE net's track copper, with `pads` attached.
 
     The weighted graph `pin_pair_path_length` walks (see its docstring for the
@@ -1963,7 +2034,12 @@ def _net_track_graph(pcb_data: PCBData, net_id: int, pads,
     pad -- is charged its straight distance to the pad's centre, as a via's
     is; a pad a walk starts or ends on joins at no cost, and so does a
     passed pad whose copper touches one (directly or through other passed
-    pads: one terminal, #1629).
+    pads: one terminal, #1629). With `charge_end_joints` (#2224, the
+    pin-pair walk) a node where a run only goes on (two track pieces: a
+    joint or a bend) is charged its straight distance to such a pad's
+    centre, and a track is cut where it crosses its outline; a track end or
+    a branch point still joins it at no cost. Splitting a run makes only
+    such two-piece nodes, so it cannot shorten the walk.
 
     `detail`, when given, is filled with what each edge IS, for a measure
     that reads the copper a walk selected (`_selected_copper_mm`):
@@ -2115,10 +2191,12 @@ def _net_track_graph(pcb_data: PCBData, net_id: int, pads,
                                            if kind == 'via' else tolerance))
             if t is not None:
                 cuts.append(t)
-            if kind == 'pad' and id(_obj) in through:
+            if kind == 'pad' and (charge_end_joints or id(_obj) in through):
                 # #1867: a passed pad is cut where the track crosses its
                 # outline, as a via is at its edge, so a walk across it is
-                # charged from that edge straight to the centre
+                # charged from that edge straight to the centre (#2224: and
+                # with charge_end_joints an end pad, for a run that goes on
+                # to its centre)
                 cuts.extend(_pad_outline_crossings(s, ux, uy, length, _obj,
                                                    tolerance))
             if kind == 'via':
@@ -2184,6 +2262,10 @@ def _net_track_graph(pcb_data: PCBData, net_id: int, pads,
                 via_contact_layers.setdefault(id(via), set()).update(common)
 
     track_nodes = list(adjacency.keys())
+    # #2224: a node where a run only goes on -- a joint or a bend -- has two
+    # neighbours on the track copper; a track end has one, a branch more
+    track_joints = {n for n, nbrs in adjacency.items()
+                    if len({m for m, _w in nbrs}) == 2}
     pad_nodes: Dict[int, List[int]] = {}
     hubs_by_obj: Dict[int, Dict[str, int]] = {}
     _half_inner = _release_key(length_measure_release()) >= (10, 0, 2)
@@ -2203,8 +2285,10 @@ def _net_track_graph(pcb_data: PCBData, net_id: int, pads,
                                  ('via_join', obj, node))
                         joined = True
                 elif hit(nx, ny, half_w.get(node, 0.0)):
+                    charged = (id(obj) in through
+                               or (charge_end_joints and node in track_joints))
                     add_edge(hub, node, math.hypot(nx - cx, ny - cy)
-                             if id(obj) in through else 0.0, ('pad', obj))
+                             if charged else 0.0, ('pad', obj))
                     hub_joins.setdefault(hub, []).append(node)
                     joined = True
             if joined or kind == 'pad' \
@@ -2340,6 +2424,15 @@ def _selected_copper_mm(pcb_data: PCBData, net_id: int, picked, detail,
 #: KiCad's DRC epsilon (ADVANCED_CFG m_DRCEpsilon, 0.0005 mm): a coupled
 #: segment pair's gap is out of a diff_pair_gap window only beyond it.
 KICAD_DRC_EPSILON_MM = 0.0005
+
+
+def kicad_grades_shortfall(shortfall_mm: float) -> bool:
+    """Whether KiCad's DRC reports a clearance ``shortfall_mm`` short (the
+    clearance asked minus the gap there is): it measures in whole nm, as
+    check_drc reads a shortfall (``round(req - gap, 6)``), and reports one
+    only beyond its absolute epsilon, KICAD_DRC_EPSILON_MM -- check_drc's
+    grade at ``--clearance-margin-mm`` set to it."""
+    return round(shortfall_mm, 6) > KICAD_DRC_EPSILON_MM
 
 
 class CopperIndex:
@@ -2907,6 +3000,18 @@ def expand_net_patterns(pcb_data: PCBData, patterns: List[str],
                        if n.lstrip('/') == want or n.rsplit('/', 1)[-1] == want)
         return f" (did you mean {', '.join(repr(c) for c in close[:3])}?)" if close else ""
 
+    def _namesakes(pat: str, label: str) -> None:
+        """Say so when a literal names one net (named_net) that other nets end
+        in too: they are not taken, and a caller who meant them names them."""
+        one = named_net(pat, known_net_names)
+        if one is None or quiet:
+            return
+        others = sorted(n for n in known_net_names if n != one and n.rsplit('/', 1)[-1] == pat)
+        if others:
+            print(f"{label} names the net '{one}' alone; {len(others)} other net(s) end in "
+                  f"'{pat}': {', '.join(others[:5])}{' ...' if len(others) > 5 else ''} -- "
+                  f"name them to take them too")
+
     for raw_pattern in patterns:
         # Classify the pattern: exclusion ("!FOO"), escaped literal ("\!FOO"), or
         # plain include. A "!FOO" that verbatim names a real net is a literal
@@ -2923,12 +3028,14 @@ def expand_net_patterns(pcb_data: PCBData, patterns: List[str],
         # Check for exclusion pattern (starts with !)
         # Both branches below resolve through net_pattern_matches, so the
         # unqualified spelling ('!GND') excludes the board's sheet-qualified
-        # '/GND' instead of silently matching nothing (#292/#493).
+        # '/GND' instead of silently matching nothing (#292/#493) -- and a
+        # literal that is a net's own name names that net alone (named_net).
         if is_exclude:
             exclude_pattern = pattern[1:]  # Remove the !
             matches = [name for name in all_net_names
                        if net_pattern_matches(name, exclude_pattern,
                                               _known_frozen)]
+            _namesakes(exclude_pattern, f"Exclusion '!{exclude_pattern}'")
             is_wildcard = '*' in exclude_pattern or '?' in exclude_pattern
             if matches:
                 label = (f"Exclusion pattern '!{exclude_pattern}'" if is_wildcard
@@ -2937,12 +3044,11 @@ def expand_net_patterns(pcb_data: PCBData, patterns: List[str],
                     print(f"{label} matched {len(matches)} net(s): "
                           f"{', '.join(sorted(matches)[:5])}"
                           f"{' ...' if len(matches) > 5 else ''}")
-                # #513 item 19: the #292 trailing-path-component heuristic can
-                # sweep up a DISTINCT net that merely shares the leaf name --
-                # wrass_audio_card's '!GND' also excluded '/Expansion/GND' (a
-                # separate 2-pad net, never tied to main GND), which then
-                # silently got zero copper. Warn when an unqualified literal
-                # exclusion matched extra differently-qualified nets.
+                # #513 item 19: with no net of the literal's own name (named_net),
+                # the #292 trailing-path-component rule takes every sheet's net
+                # ending in it, and some may be DISTINCT nets that need copper
+                # (a sheet-local GND of two pads). Warn when an unqualified
+                # literal exclusion matched several differently-qualified nets.
                 if not is_wildcard:
                     _exact = {exclude_pattern, '/' + exclude_pattern.lstrip('/')}
                     _others = [m for m in matches if m not in _exact
@@ -2972,6 +3078,7 @@ def expand_net_patterns(pcb_data: PCBData, patterns: List[str],
             matches = sorted([name for name in all_net_names
                               if net_pattern_matches(name, pattern, _known_frozen)
                               and name not in excluded])
+            _namesakes(pattern, f"'{pattern}'")
             if '*' in pattern or '?' in pattern:
                 if not matches:
                     print(f"Warning: Pattern '{pattern}' matched no nets")
@@ -3338,19 +3445,29 @@ def resolve_gnd_net_id(pcb_data: PCBData,
     """Resolve the board's ground net for GND return-via placement (issue #379).
 
     Returns ``(net_id, net_name)``, or ``(None, None)`` if no ground net is
-    found. Priority: an explicit ``preferred_name`` (e.g. ``--gnd-via-net``,
-    matched ignoring the sheet-path prefix) > an exact 'GND' > the GND family,
-    picking the shortest family name (then lowest net id) so a plain 'GND' beats
-    'GNDA'/'GNDD' deterministically. net 0 (unconnected) is never a ground net.
+    found. Priority: an explicit ``preferred_name`` (e.g. ``--gnd-via-net``: the
+    net of that name, else one ending in it, case ignored) > a 'GND' > the GND
+    family, picking the shortest family
+    name so a plain 'GND' beats 'GNDA'/'GNDD'. Among nets that end in one name
+    the board's own is taken -- the least deep sheet path, then the most pads
+    -- never a sheet's namesake by its net id: a sheet-local /Expansion/GND of
+    two pads is a separate net, not the board's ground. net 0 (unconnected) is
+    never a ground net.
     """
     nets = [(nid, net) for nid, net in pcb_data.nets.items()
             if nid != 0 and net.name]
+    _pbn = getattr(pcb_data, 'pads_by_net', None) or {}
+    npads = lambda nid: len(_pbn.get(nid, ()) or ())   # noqa: E731
+    rank = lambda kv: (kv[1].name.strip('/').count('/'), -npads(kv[0]), kv[1].name, kv[0])   # noqa: E731
     if preferred_name:
+        same = next(((nid, net.name) for nid, net in nets if net.name == preferred_name), None)
+        if same is not None:
+            return same                         # (the net of that name: named_net)
         want = _gnd_base(preferred_name)
-        for nid, net in nets:
-            if _gnd_base(net.name) == want:
-                return nid, net.name
-    exact = sorted((nid, net) for nid, net in nets if _gnd_base(net.name) == 'GND')
+        same = sorted(((nid, net) for nid, net in nets if _gnd_base(net.name) == want), key=rank)
+        if same:
+            return same[0][0], same[0][1].name
+    exact = sorted(((nid, net) for nid, net in nets if _gnd_base(net.name) == 'GND'), key=rank)
     if exact:
         return exact[0][0], exact[0][1].name
     fam = [(nid, net) for nid, net in nets if is_ground_net_name(net.name)]
@@ -3544,12 +3661,15 @@ def extract_diff_pair_base(net_name: str) -> Optional[Tuple[str, bool, str]]:
     # so USB_D+/USB_D- pair (issue #181). Only for auto-names: user-named
     # hierarchical nets like '/bank1/CLK_N' must keep their full path so they
     # don't pair across banks. KiCad escapes '/' in net names as '{slash}', so
-    # split on either form.
+    # split on either form. The part's reference stays in front of the leaf
+    # ('U12-USB_D+'): the same pin names on a second chip (U13's USB_D+/USB_D-)
+    # are that chip's own pair, never one half of U12's.
     if is_auto_name:
         path = net_name.replace('{slash}', '/')
         if '/' in path:
-            net_name = path.rsplit('/', 1)[-1]
-            ref_sep = -1
+            ref = path.split('-', 1)[0]
+            net_name = f"{ref}-{path.rsplit('/', 1)[-1]}"
+            ref_sep = len(ref)
 
     # NOTE (issue #192): the DDR true/complement (_t_/_c_) rules are checked LAST,
     # AFTER the explicit polarity-suffix rules below (+/-, _P/_N, P/N, USB,
@@ -3648,7 +3768,8 @@ def extract_diff_pair_base(net_name: str) -> Optional[Tuple[str, bool, str]]:
     return None
 
 
-def matches_diff_pair_patterns(net_name: str, base_name: str, patterns: List[str]) -> bool:
+def matches_diff_pair_patterns(net_name: str, base_name: str, patterns: List[str],
+                               net_names=None, bases=None) -> bool:
     """
     Return True if any glob pattern selects this diff-pair half.
 
@@ -3658,11 +3779,28 @@ def matches_diff_pair_patterns(net_name: str, base_name: str, patterns: List[str
     base name (e.g. '/DVI_CK') select the whole pair, even for hierarchical
     (slash-separated) net names where '*_P' would otherwise miss the '_N'
     sibling and a leaf/base name would never equal the full path. (issue #120)
+
+    A LITERAL with no path that is a net's own name, or a pair's own base, on
+    the board -- `net_names` (board_net_names), `bases` (the pairs' bases) --
+    names that net's or that base's pair alone (named_net): 'CLK_P', a global
+    net, is not also /IO1/CLK_P's pair.
     """
-    candidates = (net_name, net_name.rsplit('/', 1)[-1],
-                  base_name, base_name.rsplit('/', 1)[-1])
-    return any(fnmatch.fnmatchcase(candidate, pattern)
-               for pattern in patterns for candidate in candidates)
+    for pattern in patterns:
+        one = named_net(pattern, net_names)
+        if one is not None:
+            if net_name == one:
+                return True
+            continue
+        one = named_net(pattern, bases)
+        if one is not None:
+            if base_name == one:
+                return True
+            continue
+        if any(fnmatch.fnmatchcase(candidate, pattern)
+               for candidate in (net_name, net_name.rsplit('/', 1)[-1],
+                                 base_name, base_name.rsplit('/', 1)[-1])):
+            return True
+    return False
 
 
 def find_differential_pairs(pcb_data: PCBData, patterns: List[str]) -> Dict[str, DiffPairNet]:
@@ -3687,6 +3825,7 @@ def find_differential_pairs(pcb_data: PCBData, patterns: List[str]) -> Dict[str,
 
     # Collect all diff-pair halves, regardless of pattern, so a pattern that
     # only catches one half can still pull in its sibling below.
+    halves = []
     for net_id, net in pcb_data.nets.items():
         net_name = net.name
         if not net_name or net_id == 0:
@@ -3709,8 +3848,13 @@ def find_differential_pairs(pcb_data: PCBData, patterns: List[str]) -> Dict[str,
         else:
             pairs[key].n_net_id = net_id
             pairs[key].n_net_name = net_name
+        halves.append((net_name, base_name, key))
 
-        if matches_diff_pair_patterns(net_name, base_name, patterns):
+    # (a literal naming a net or a pair's base names that one: named_net)
+    net_names = board_net_names(pcb_data)
+    bases = {k[0] for k in pairs}
+    for net_name, base_name, key in halves:
+        if matches_diff_pair_patterns(net_name, base_name, patterns, net_names, bases):
             matched_keys.add(key)
 
     # Filter to only complete pairs whose key was matched, keyed by base name
@@ -3727,6 +3871,22 @@ def find_differential_pairs(pcb_data: PCBData, patterns: List[str]) -> Dict[str,
         complete_pairs[name] = pair
 
     return complete_pairs
+
+
+def diff_pairs_selected(pcb_data: PCBData, patterns: List[str]) -> Dict[str, DiffPairNet]:
+    """The complete pairs a route_diff.py --nets list PATTERNS selects, as
+    route_diff selects them: the patterns expanded to the board's nets
+    (expand_net_patterns, which passes a pair's base name through), each net
+    handed on as a literal (literal_net_pattern), and the pairs found from
+    those (find_differential_pairs). So a literal that is one net's or one
+    pair's own name selects that net's or that pair's alone (named_net). The
+    GUI plan executor selects a step's pairs here, so both fronts take the
+    same pairs."""
+    import contextlib
+    import io as _io
+    with contextlib.redirect_stdout(_io.StringIO()):
+        names = expand_net_patterns(pcb_data, list(patterns))
+    return find_differential_pairs(pcb_data, [literal_net_pattern(n) for n in names])
 
 
 def find_single_ended_nets(
@@ -3988,17 +4148,36 @@ def get_chip_pad_positions(pcb_data: PCBData, net_ids: List[int], min_pads: int 
     # per-call subsets just index the dict. The vectorized retire test below
     # runs the same float64 ops elementwise, so decisions are bit-identical
     # to the scalar genexpr it replaces.
+    # Only the chip parts' nets are ever looked up below, so only their
+    # copper is read: the segments are picked by net at C speed and walked in
+    # list order, each net's points in the order the whole-board walk gave.
     _epoch = getattr(pcb_data, '_copper_epoch', 0)
     _apm = getattr(pcb_data, '_attach_pts_memo', None)
-    if _apm is None or _apm[0] != _epoch:
+    if _apm is None or _apm[0] != (_epoch, _rk):
+        _chip_nets = {pad.net_id for ref in chip_refs
+                      for pad in pcb_data.footprints[ref].pads}
         _raw: dict = {}
-        for seg in pcb_data.segments:
+        _segs = pcb_data.segments
+        try:
+            from operator import attrgetter as _ag
+            _nid = _np.fromiter(map(_ag('net_id'), _segs), dtype=_np.int64,
+                                count=len(_segs))
+            _want = _np.fromiter((n for n in _chip_nets if isinstance(n, int)),
+                                 dtype=_np.int64)
+            _pick = [_segs[i] for i in
+                     _np.flatnonzero(_np.isin(_nid, _want)).tolist()]
+            if len(_want) != len(_chip_nets):
+                raise TypeError('a non-integer net id')
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            _pick = [s for s in _segs if s.net_id in _chip_nets]
+        for seg in _pick:
             _raw.setdefault(seg.net_id, []).append((seg.start_x, seg.start_y))
             _raw[seg.net_id].append((seg.end_x, seg.end_y))
         for via in pcb_data.vias:
-            _raw.setdefault(via.net_id, []).append((via.x, via.y))
+            if via.net_id in _chip_nets:
+                _raw.setdefault(via.net_id, []).append((via.x, via.y))
         _apm = pcb_data._attach_pts_memo = (
-            _epoch,
+            (_epoch, _rk),
             {nid: _np.array(pts, dtype=_np.float64)
              for nid, pts in _raw.items()})
     attach_points = _apm[1]

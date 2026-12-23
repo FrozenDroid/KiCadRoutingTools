@@ -131,7 +131,58 @@ def remove_listed_vias(board, pcbnew, vias) -> int:
     return removed
 
 
-def ui_thread_status(status_text, progress_bar, message):
+def progress_view(current, total, label):
+    """(percent 0..100 or None, text) of an engine progress report
+    ``progress_callback(current, total, label)``, the one way every tab shows
+    one: a counted report is ``label (current/total)`` at current/total; a
+    FRACTION report (``progress_stages.WHOLE``: a step of many stages, the QFN
+    lattice's) is its label as it says it -- it carries its own counts -- at
+    its fraction; an uncounted one (total 0) is its label with no percent.
+    wx-free."""
+    label = str(label or '')
+    if not total:
+        return None, label
+    pct = max(0, min(100, int(100 * current / total)))
+    try:
+        from progress_stages import is_fraction
+        if is_fraction(total):
+            return pct, label
+    except Exception:                                       # noqa: BLE001
+        pass
+    return pct, f"{label} ({current}/{total})"
+
+
+#: A worker's status line unchanged this long (seconds) shows how long it has
+#: been unchanged (tick_stage_clock).
+STAGE_CLOCK_AFTER = 2.0
+
+
+def tick_stage_clock(owner, status_text):
+    """A running worker's status line, from the tab's poll: where it has said
+    the same thing for STAGE_CLOCK_AFTER seconds or more -- one search, a zone
+    refill, a board read, work no engine counts -- the seconds it has, after
+    it ('... - 12 s'), so the line shows the run alive and how long this stage
+    has run. The engine's next report replaces it. State on OWNER (the tab).
+    Guarded: it never breaks the poll."""
+    try:
+        import time
+        cur = status_text.GetLabel()
+        now = time.monotonic()
+        st = getattr(owner, '_stage_clock', None)
+        if st is None or cur != st[2]:
+            owner._stage_clock = [cur, now, cur]
+            return
+        n = int(now - st[1])
+        if n >= STAGE_CLOCK_AFTER:
+            text = f"{st[0]} - {n} s"
+            if text != st[2]:
+                status_text.SetLabel(text)
+                st[2] = text
+    except Exception:                                       # noqa: BLE001
+        pass
+
+
+def ui_thread_status(status_text, progress_bar, message, percent=None):
     """Show `message` for work running ON the wx main thread.
 
     Engine-thread progress reaches the UI through wx.CallAfter, so the main
@@ -166,6 +217,10 @@ def ui_thread_status(status_text, progress_bar, message):
     re-enter a handler mid-run. This is deliberately narrower than the plain
     wx.Yield() the tabs use once at run start.
 
+    PERCENT (0..100), where given, puts `progress_bar` at that value -- a
+    determinate SetValue, which starts no animation (the bar of a worker's
+    run: the fanout tab's engines report through here, marshalled).
+
     Escape hatch: KICAD_NO_UI_STATUS_REPAINT=1 sets the label but never forces
     the paint or pumps the loop. The status then lags on blocking phases (the
     pre-fix behaviour), which is strictly cosmetic -- so if a repaint from
@@ -180,12 +235,20 @@ def ui_thread_status(status_text, progress_bar, message):
         import time
         import wx
         if not wx.IsMainThread():
-            wx.CallAfter(ui_thread_status, status_text, progress_bar, message)
+            wx.CallAfter(ui_thread_status, status_text, progress_bar, message,
+                         percent)
             return
         _IN_UI_STATUS = True
         try:
             no_repaint = os.environ.get('KICAD_NO_UI_STATUS_REPAINT', '') in \
                 ('1', 'yes', 'true')
+            if percent is not None and progress_bar:
+                try:
+                    if progress_bar.GetRange() != 100:
+                        progress_bar.SetRange(100)
+                    progress_bar.SetValue(max(0, min(100, int(percent))))
+                except Exception:                           # noqa: BLE001
+                    pass
             if status_text:
                 status_text.SetLabel(message)
                 if not no_repaint:
@@ -732,6 +795,52 @@ def sync_footprint_positions_from_board(board, pcb_data):
         return 0
 
 
+def move_copper_text_off_copper_board(board):
+    """Move board-level text (PCB_TEXT, PCB_TEXTBOX) off copper layers on the
+    live pcbnew board -- the GUI twin of
+    kicad_writer.move_copper_text_to_silkscreen (#2104).
+
+    Both fronts ask `kicad_parser.copper_text_destination` with the layer's
+    file token: F.Cu -> F.SilkS, B.Cu -> B.SilkS, any inner copper layer
+    -> Cmts.User. A knockout text keeps its knockout flag (SetLayer does not
+    touch it). Matched by GetClass, never isinstance: a PCB_TEXTBOX is a
+    PCB_SHAPE and a dimension is a PCB_TEXT in pcbnew's class tree. Footprint
+    text is not touched. Returns the number of texts moved.
+    """
+    from kicad_parser import copper_text_destination, pcbnew_layer_maps
+
+    # The FILE tokens (F.Cu, In1.Cu, F.SilkS, Cmts.User) both ways, never the
+    # display names: a layer may be renamed, and KiCad's own standard names
+    # for the technical layers are the long forms (F.Silkscreen).
+    _cu, id_to_name, get_layer_name = pcbnew_layer_maps(board)
+    by_name = {name: lid for lid, name in id_to_name.items()}
+
+    moved = 0
+    for drawing in board.GetDrawings():
+        if drawing.GetClass() not in ('PCB_TEXT', 'PCB_TEXTBOX'):
+            continue
+        dest = copper_text_destination(get_layer_name(drawing.GetLayer()))
+        if dest and dest in by_name:
+            drawing.SetLayer(by_name[dest])
+            moved += 1
+    return moved
+
+
+def move_copper_off_copper_board(board, move_text=True):
+    """The CLI writers' text and graphic relocation on a live board, for a
+    tab's apply: net-less copper logos and graphics always (a pad-less logo
+    is no obstacle, so the copper just applied could short it; #146), board
+    text when the shared "Move copper text" box is on (#2104: F.Cu/B.Cu to
+    silkscreen, inner layers to Cmts.User)."""
+    gfx = move_copper_graphics_to_silkscreen_board(board)
+    if gfx:
+        print(f"Moved {gfx} copper graphic(s)/logo(s) to silkscreen")
+    text = move_copper_text_off_copper_board(board) if move_text else 0
+    if text:
+        print(f"Moved {text} text element(s) off copper layers")
+    return text, gfx
+
+
 def move_copper_graphics_to_silkscreen_board(board):
     """Move copper graphic shapes (logos / artwork drawn as polys, lines, arcs,
     circles, rects, curves) from F.Cu/B.Cu to the matching silkscreen layer on the
@@ -764,6 +873,12 @@ def move_copper_graphics_to_silkscreen_board(board):
         # PCB_SHAPE covers gr_line/poly/arc/circle/rect/curve, and footprint
         # graphics (unified onto PCB_SHAPE in modern KiCad).
         if not isinstance(item, pcbnew.PCB_SHAPE):
+            return
+        # A text box is a PCB_SHAPE in pcbnew's class tree, but it is TEXT:
+        # the text mover decides it (#2104), as the CLI's graphics mover
+        # never matches gr_text_box. Moving it here moved it with the
+        # "Move copper text" box unchecked, on the Planes tab.
+        if item.GetClass() in ('PCB_TEXTBOX', 'PCB_TEXT'):
             return
         # #337: a NET-TIED copper graphic is functional copper the router models
         # as an immutable obstacle -- LEAVE it (moving it deletes a real
@@ -1098,10 +1213,20 @@ def persist_live_tool_records(board, same_net_pad_clearance=None):
             # #678: the fanout tab's pour-served balls, same step boundary.
             persist_pour_served_pads(_pro, consume_pour_served_pads(),
                                      board=board)
+            # the parts qfn_fanout's lattice method laid (a later fanout step
+            # lays them no more), same step boundary
+            from protected_nets import (consume_qfn_lattice_parts,
+                                        persist_qfn_lattice_parts)
+            persist_qfn_lattice_parts(_pro, consume_qfn_lattice_parts(),
+                                      board=board)
             # #1807: the improvement gate's record of this step's trade.
             from improvement_gate import consume_lap_history
             from protected_nets import persist_lap_history
             persist_lap_history(_pro, consume_lap_history(), board=board)
+            # --defer-audits: the record a route step left, if not yet written.
+            from deferred_audits import consume as _consume_deferred
+            from protected_nets import persist_deferred_audits
+            persist_deferred_audits(_pro, _consume_deferred(), board=board)
             # #581: an ACTIVE same-net pad via clearance, as every CLI routing
             # step records it, so a later chain step keeps vias off same-net
             # pads too (the persist is a no-op for <= 0).
@@ -1433,6 +1558,12 @@ def update_live_drc_floors(board, *, clearance=None, track_width=None,
         # floors an override at min_clearance) -- parity with compute_targets.
         try:
             _ovr = board_minima_from_live(board).get('min_pad_clearance_override')
+            # #2244: an override below the live rule was floored at it when
+            # routing (as KiCad floors it), so it never lowers the rule
+            from fix_kicad_drc_settings import live_min_clearance
+            _live_mc = live_min_clearance(board)
+            if _ovr and _live_mc is not None and _live_mc > _ovr:
+                _ovr = _live_mc
             if _ovr and _clr_floor is not None and float(_clr_floor) > _ovr:
                 _clr_floor = _ovr
         except Exception:
@@ -1462,16 +1593,20 @@ def update_live_drc_floors(board, *, clearance=None, track_width=None,
         # step", NOT "lower the rule to zero". Unlike every other floor here,
         # copper-to-edge is PINNED UP to the fab minimum (0.20 mm): a board
         # declaring a sub-fab (or 0) edge rule would otherwise grade clean while
-        # copper runs to the milled edge. Raise to max(routed edge, fab floor);
-        # a board rule already above the fab floor (e.g. 0.5) is preserved.
-        from fix_kicad_drc_settings import fab_edge_floor
-        _edge_pin = max(edge_clearance or 0.0, fab_edge_floor())
-        if _edge_pin > 0:
+        # copper runs to the milled edge. A declared rule is raised to the fab
+        # floor and no further, else only loosened to the routed edge; one the
+        # board leaves out takes max(routed edge, fab floor) (#2105, the file
+        # writer's edge_rule_floor).
+        from fix_kicad_drc_settings import fab_edge_floor, edge_rule_floor
+        _edge_new = edge_rule_floor(
+            (getattr(bds, 'm_CopperEdgeClearance', 0) / 1e6
+             if 'min_copper_edge_clearance' in _declared else None),
+            edge_clearance, fab_edge_floor())
+        if _edge_new is not None:
             note_live_declared(board, ('min_copper_edge_clearance',))
-            _pin_iu = mm_to_iu(float(_edge_pin))
-            if getattr(bds, 'm_CopperEdgeClearance', 0) < _pin_iu \
-                    or 'min_copper_edge_clearance' not in _declared:
-                bds.m_CopperEdgeClearance = _pin_iu
+            _new_iu = mm_to_iu(float(_edge_new))
+            if getattr(bds, 'm_CopperEdgeClearance', 0) != _new_iu:
+                bds.m_CopperEdgeClearance = _new_iu
         try:
             _nc = default_netclass(board)
             if _nc is not None:

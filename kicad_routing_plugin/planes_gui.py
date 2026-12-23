@@ -333,9 +333,25 @@ class CreatePlanesOptionsPanel(wx.Panel):
         self.thermal_vias = wx.CheckBox(self, label="Thermal via arrays under exposed pads")
         self.thermal_vias.SetValue(defaults.THERMAL_VIAS)
         self.thermal_vias.SetToolTip(
-            "Give exposed/thermal pads (>= 2mm both axes) a lattice of vias into "
-            "the plane instead of a single shared via (#487)")
+            "Give exposed/thermal pads (at least the size below, both axes) a "
+            "lattice of vias into the plane instead of a single shared via (#487)")
         zone_sizer.Add(self.thermal_vias, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
+
+        # #1975: route_planes.py --thermal-pad-min, named after the
+        # create_plane param so a plan step replaying the flag sets it.
+        _trow = wx.BoxSizer(wx.HORIZONTAL)
+        _trow.Add(wx.StaticText(self, label="Smallest exposed pad for an array (mm):"),
+                  0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+        r = defaults.PARAM_RANGES['thermal_pad_min']
+        self.thermal_pad_min = wx.SpinCtrlDouble(
+            self, min=r['min'], max=r['max'],
+            initial=defaults.THERMAL_PAD_MIN_MM, inc=r['inc'])
+        self.thermal_pad_min.SetDigits(r['digits'])
+        self.thermal_pad_min.SetToolTip(
+            "An exposed pad smaller than this on either axis gets no thermal "
+            "via array; the step names it (route_planes.py --thermal-pad-min)")
+        _trow.Add(self.thermal_pad_min, 1, wx.EXPAND)
+        zone_sizer.Add(_trow, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
 
         # route_planes.py --skip-existing-zones, named after the create_plane
         # param. Unchecked is the CLI default: a net's pour already on the
@@ -543,6 +559,7 @@ class CreatePlanesOptionsPanel(wx.Panel):
             'gnd_via_net': self.gnd_via_net.GetValue(),
             'thermal_relief': self.thermal_relief.GetValue(),
             'thermal_vias': self.thermal_vias.GetValue(),
+            'thermal_pad_min': self.thermal_pad_min.GetValue(),
             'skip_existing_zones': self.skip_existing_zones.GetValue(),
             'stitch_vias': self.stitch_vias.GetValue(),
             'stitch_pitch': self.stitch_pitch.GetValue(),
@@ -820,6 +837,17 @@ class PlanesTab(wx.Panel):
             wx.MessageBox(_ncl_err, "Invalid Net Clearances File",
                           wx.OK | wx.ICON_WARNING)
             return
+        # #2066: the stitch pass reads the design brief's keep_away; a
+        # malformed one is refused before the run, as route_planes.py refuses
+        # it at argparse time, not after the pours as a failed operation.
+        if config.get('stitch_vias') or config.get('stitch_edge_fence'):
+            try:
+                from keep_away import read_brief_keep_away
+                read_brief_keep_away(self.board_filename)
+            except ValueError as e:
+                wx.MessageBox(str(e), "Invalid Keep-away Rule",
+                              wx.OK | wx.ICON_WARNING)
+                return
 
         # Disable UI
         self.action_btn.Disable()
@@ -832,6 +860,9 @@ class PlanesTab(wx.Panel):
 
         # Run in thread
         import threading
+        # (no App Nap while it runs: app_nap; ended in _on_operation_complete)
+        from . import app_nap
+        app_nap.hold(self, 'KiCad Routing Tools: planes')
         self._routing_thread = threading.Thread(
             target=self._run_planes_operation,
             args=(config,),
@@ -898,9 +929,11 @@ class PlanesTab(wx.Panel):
     def _update_progress(self, current, total, label):
         """Update progress bar and status text (must run on the UI thread)."""
         if total > 0:
+            from .gui_utils import progress_view
+            pct, text = progress_view(current, total, label)
             self.progress_bar.SetRange(100)
-            self.progress_bar.SetValue(min(100, int(100 * current / total)))
-            self.status_text.SetLabel(f"{label} ({current}/{total})")
+            self.progress_bar.SetValue(pct)
+            self.status_text.SetLabel(text)
         else:
             self.progress_bar.Pulse()  # Indeterminate phase
             self.status_text.SetLabel(label)
@@ -1098,6 +1131,7 @@ class PlanesTab(wx.Panel):
                 voronoi_seed_interval=config.get('voronoi_seed_interval',
                                                  defaults.VORONOI_SEED_INTERVAL),
                 plane_max_iterations=config.get('plane_max_iterations', defaults.MAX_ITERATIONS),
+                thermal_pad_min=config.get('thermal_pad_min', defaults.THERMAL_PAD_MIN_MM),
                 debug_lines=config.get('debug_lines', False),
                 add_teardrops=config.get('add_teardrops', False),
                 verbose=config.get('verbose', False),
@@ -1335,6 +1369,9 @@ class PlanesTab(wx.Panel):
         if self._routing_thread and self._routing_thread.is_alive():
             if self._cancel_requested:
                 self.status_text.SetLabel("Cancelling...")
+            else:
+                from .gui_utils import tick_stage_clock
+                tick_stage_clock(self, self.status_text)
             wx.CallLater(100, self._poll_operation)
         else:
             self._on_operation_complete()
@@ -1347,6 +1384,8 @@ class PlanesTab(wx.Panel):
         try:
             self._on_operation_complete_body()
         finally:
+            from . import app_nap
+            app_nap.release(self)
             self.action_btn.Enable()
             self.cancel_btn.SetLabel("Close")
 
@@ -1499,6 +1538,17 @@ class PlanesTab(wx.Panel):
         gfx_moved = move_copper_graphics_to_silkscreen_board(board)
         if gfx_moved:
             print(f"Moved {gfx_moved} copper graphic(s)/logo(s) to silkscreen")
+
+        # Board text off copper (#2104), as the CLI plane writer does with
+        # move_copper_text_to_silkscreen: F.Cu/B.Cu text to silkscreen, inner
+        # text to Cmts.User. Gated on the shared "Move copper text" box,
+        # exactly as the Route tab's apply is, so the two tabs agree.
+        if (getattr(self, '_plane_drc_config', None) or {}).get(
+                'move_copper_text', True):
+            from .gui_utils import move_copper_text_off_copper_board
+            text_moved = move_copper_text_off_copper_board(board)
+            if text_moved:
+                print(f"Moved {text_moved} text element(s) off copper layers")
 
         # Delete the tracks/vias of nets that were ripped to clear a blocked pad
         # repair - their re-routed copper is in _new_segments/_new_vias below, so
@@ -1920,7 +1970,7 @@ class PlanesTab(wx.Panel):
             via_drill=(cfg or {}).get('via_drill'))
         if cfg and cfg.get('fix_drc_settings', True):
             try:
-                from fix_kicad_drc_settings import (compute_targets, severity_plan,
+                from fix_kicad_drc_settings import (compute_targets, live_min_clearance, severity_plan,
                                                     apply_targets_to_board, fab_edge_floor)
                 # Grade at the smallest clearance any step actually routed at
                 # (e.g. fine-pitch taps below nominal), mirroring the CLI.
@@ -1952,7 +2002,9 @@ class PlanesTab(wx.Panel):
                     fab_edge=fab_edge_floor(),
                     copper_holes=_pkw['copper_holes'],
                     # #530: caps min_clearance at the smallest pad override
-                    minima=board_minima_from_live(board))
+                    minima=board_minima_from_live(board),
+                    # #2244: overrides floor at the live rule, as KiCad's
+                    override_floor=live_min_clearance(board))
                 # #856: severities only on explicit request; {} = untouched.
                 _sev = severity_plan() if cfg.get('relax_drc_severities') else {}
                 if apply_targets_to_board(

@@ -116,7 +116,13 @@ REGISTRY = {
     'kicad_routing_plugin/gui_utils.py': (
         'throttle',
         'a 0.05 s UI repaint throttle so a fast per-ball burst costs a '
-        'bounded number of event-loop turns.'),
+        'bounded number of event-loop turns, and the stage clock: the seconds '
+        'a running tab\'s status line has been unchanged, shown after it.'),
+    'py_router/progress_stages.py': (
+        'throttle',
+        'a 0.25 s progress throttle: a clock decides only how often a stage\'s '
+        'report reaches the callback, or prints as a KRT_PROGRESS line; '
+        'nothing it reads reaches a routing decision.'),
 
     # --- records: a timestamp stored as data --------------------------------
     'py_placer/board_store.py': ('record', 'ledger row timestamp'),
@@ -176,12 +182,28 @@ REGISTRY = {
         "check_reachability --part line (#1817); the flow reads no clock"),
     'py_tools/board_score.py': ('reporting', "per-tool wall seconds, SCORE_JSON "
                                 "tool_seconds (#1202)"),
+    'py_tools/trial_power_crossing.py': (
+        'reporting', "a trial's solve_seconds and elapsed_seconds in its "
+        "report.json rows (#2186); no clock decides a trial"),
     'py_router/route_diff.py': ('reporting', 'phase timing prints'),
     'py_router/cli_banner.py': (
         'reporting', "the CLI's whole-run `Wall time:` line before EXIT="),
     'py_router/global_plan.py': ('reporting', 'plan timing print'),
+    'py_router/plan_together.py': (
+        'reporting', "the plan's elapsed seconds in its round and summary lines and its "
+        "record's `seconds`, which nothing compares"),
+    'py_router/qfn_fanout/lattice_method.py': (
+        'reporting', "a part's `secs` and `lattice_secs` on its QFN_FANOUT_PATH line and in "
+        "JSON_SUMMARY's fanout_paths; nothing compares them"),
     'py_router/leg_rip.py': ('reporting', 'per-rip ms print'),
     'py_router/net_rescue.py': ('reporting', "per-net timing and summary['time']"),
+    'py_router/pour_guard.py': (
+        'reporting', "PourSplitCheck's `secs`, the time its pour checks took: "
+        "the smoothing prints it (`pour check N s`) and returns it in its "
+        "stats as `pour_check_s`; nothing compares it"),
+    'py_router/pour_cut_exchange.py': (
+        'reporting', "repair_cut_pieces' `time`, its elapsed seconds in "
+        "JSON_SUMMARY's `pour_cut_exchange` entry; nothing compares it"),
     'py_router/phase3_routing.py': ('reporting', 'stats.total_time'),
     'py_router/plane_fragility.py': ('reporting', 'refresh_s accumulator'),
     'py_router/plane_obstacle_builder.py': ('reporting', 'per-stage timing prints'),
@@ -281,6 +303,24 @@ REGISTRY = {
         'has not exited 3 s later (_kill_at, read on the UI tick), SIGKILL; '
         'the run then reads Stopped with no result to apply, never a result. '
         'The rest is elapsed time shown in the step rows and the status.'),
+
+    'kicad_routing_plugin/child_run.py': (
+        'hang_detector',
+        "ChildProcess.stop sends SIGTERM to a CLI child's process group and, "
+        'if it has not exited 3 s later (_kill_at, read on the tab\'s UI '
+        'tick), SIGKILL; the run then reads Stopped with no result to apply.'),
+    'kicad_routing_plugin/bus_gui.py': (
+        'hang_detector',
+        "the Bus tab: a --find child killed for a plan step's run is waited "
+        'for 5 s at most (_abort_child) and its state cleared; the rest is '
+        "elapsed time shown in the rows and the status. The step's result is "
+        'its own exit and output, never a clock.'),
+    'kicad_routing_plugin/fanout_gui.py': (
+        'hang_detector',
+        "the Fanout tab's QFN lattice option probes its python in a child "
+        '(qfn_lattice_run.PROBE) under a 180 s timeout; its expiry reads the '
+        'python as not ready, named, and the lattice does not run. The run\'s '
+        'result is the child\'s own exit and output, never a clock.'),
 
     # --- an event-loop yield ------------------------------------------------
     'kicad_routing_plugin/differential_gui.py': (

@@ -69,10 +69,7 @@ def write_crosscut(path, with_j1=True):
     corners = [(0, 0), (40, 0), (40, 30), (0, 30)]
     for i in range(4):
         parts.append(_edge(*corners[i], *corners[(i + 1) % 4]))
-    # Without J1 the pour runs edge to edge: the 1 mm strips above and below
-    # it are a way round, which the guard's cost can make SIG2 take.
-    y0, y1 = (1, 29) if with_j1 else (0, 30)
-    parts.append(_zone('ZONE_NET', [(14, y0), (26, y0), (26, y1), (14, y1)]))
+    parts.append(_zone('ZONE_NET', [(14, 0), (26, 0), (26, 30), (14, 30)]))
     parts.append(')\n')
     with open(path, 'w', encoding='utf-8', newline='\n') as fh:
         fh.write(''.join(parts))

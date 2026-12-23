@@ -69,6 +69,16 @@ REGISTRY = {
                'the base build used to do this for it)'),
 
     # --- hands the map to a lifter ----------------------------------------
+    ('py_router/net_rescue.py', '_delta_rescue_map'): (
+        CONSUMER_LIFTS, 'the incremental rescue map: returned to '
+                        '_pristine_rescue_map, which lifts the clone it hands out'),
+    ('py_router/obstacle_map.py', 'incremental_net_map'): (
+        CONSUMER_LIFTS, 'a single-net map derived from a no-net base; its '
+                        'caller lifts it, and the KICAD_NET_MAP_VERIFY fresh '
+                        'build is compared and discarded'),
+    ('py_router/obstacle_map.py', 'rebase_no_net_map'): (
+        NOT_ROUTED, 'the cached no-net base brought up to the current copper; '
+                    'never routed on, only cloned by incremental_net_map'),
     ('py_router/route.py', 'batch_route'): (
         CONSUMER_LIFTS, "the run's base map: never routed on directly -- the "
                         'working map clones it and prepare_obstacles_inplace '
@@ -92,6 +102,12 @@ REGISTRY = {
                     "into the parent's map as it stamps, its own map is "
                     'dropped, and its lift records are composed with the '
                     "parent's so the lifters above read rows the map holds"),
+    ('py_router/obstacle_map.py', '_area_delta_passes'): (
+        NOT_ROUTED, "a delta build's sub-build of a rule region (one net's "
+                    'copper, or the copper routed since a base was built): '
+                    "its rows are written into the delta map as it stamps, "
+                    'its own map is dropped, and a delta build writes no '
+                    'lift record'),
     ('py_router/obstacle_cache.py', 'run_obstacle_audit'): (
         NOT_ROUTED, 'audit clone, measured not routed'),
     ('py_router/obstacle_cache.py', 'run_obstacle_content_audit'): (
@@ -147,6 +163,12 @@ REGISTRY = {
         NO_LIFT, 'plane region join'),
     ('py_router/plane_region_connector.py', 'route_plane_connection_wide'): (
         NO_LIFT, 'wide plane region join'),
+    ('py_router/plan_together.py', 'plan_base'): (
+        NO_LIFT, "the opt-in route-step plan's base map (KICAD_PLAN_TOGETHER): "
+                 'its search reads the map unlifted and the loop lays its '
+                 "routes as planned, so a planned route keeps off its own "
+                 "footprint's graphic copper too -- a way missed, never a "
+                 'short'),
 }
 
 

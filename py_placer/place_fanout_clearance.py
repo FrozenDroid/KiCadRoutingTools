@@ -138,6 +138,10 @@ Examples:
                         help="Move only the passives BENEATH a BGA's package, and only to poses "
                              "that keep them beneath it (a part beside the package, in the channel "
                              "the escapes run out into, stays where it is)")
+    parser.add_argument("--near", nargs="+", default=None, metavar="REF",
+                        help="Move the passives near these parts instead of those near a BGA: each "
+                             "part's own box the region a cap is near, --beneath-only not applied "
+                             "(the bus step's QFN, a decoupling cap across a pad's only escape)")
     parser.add_argument("--cap-prefix", default="C,R,FB",
                         help="Comma-separated reference prefix(es) treated as "
                              "movable passives near a BGA (default: C,R,FB = caps, "
@@ -249,9 +253,12 @@ Examples:
     from fab_notes import via_snapshot as _via_snapshot962
     _input_vias962 = _via_snapshot962(pcb_data.vias, pcb_data)
 
+    from progress_stages import line_callback
     result = repair_fanout_clearance(
         pcb_data,
         pcb_file=args.input_file,
+        # (KRT_PROGRESS lines for a front-end running this as a child)
+        progress_callback=line_callback(),
         # Both unresolved: None means "the flag was omitted" and the engine
         # resolves the base from the board, the same contract
         # board_edge_clearance has had since #733.
@@ -272,6 +279,7 @@ Examples:
         max_passes=args.max_passes,
         verbose=args.verbose,
         beneath_only=args.beneath_only,
+        near_refs=args.near or (),
         intent=intent,
     )
     if intent is not None:

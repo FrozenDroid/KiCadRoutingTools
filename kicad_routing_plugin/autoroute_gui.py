@@ -2,8 +2,8 @@
 KiCad Routing Tools - Autorouter sub-tab (Auto tab notebook).
 
 Runs the CLI's `py_router/autoroute.py` -- the deterministic chain it builds
-from the board itself (planes, fanouts, decap clearance, diff pairs, route
-passes) -- as a subprocess on a SNAPSHOT of the open board, and shows what it
+from the board itself (fine-pitch parts aligned to the routing grid,
+planes, fanouts, decap clearance, diff pairs, route passes) -- as a subprocess on a SNAPSHOT of the open board, and shows what it
 is doing from the machine-readable lines it prints:
 
   AUTOROUTE_PLAN      -> the Plan pane (design rules and where they came
@@ -40,6 +40,8 @@ import time
 
 import wx
 
+from . import bus_progress as bp
+
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(PLUGIN_DIR)
 _ENGINE_DIR = os.path.join(ROOT_DIR, 'py_router')
@@ -55,6 +57,9 @@ try:
     DEFAULT_PLANE_LAYER_COST = _AR.PLANE_LAYER_COST
 except Exception:                                               # noqa: BLE001
     DEFAULT_EFFORT_FACTOR, DEFAULT_PLANE_LAYER_COST = 2.0, -1.0
+#: --bus-step's default, the one constant both fronts read.
+import routing_defaults as _RD                                  # noqa: E402
+DEFAULT_BUS_STEP = bool(_RD.BUS_STEP)
 
 
 def _drc_text(g):
@@ -86,11 +91,12 @@ WORKDIR_PREFIX = 'krt_autoroute_'
 KEEP_RUNS = 5
 
 
-def _prune_workdirs(keep):
+def _prune_workdirs(keep, prefix=WORKDIR_PREFIX):
+    """The newest KEEP temp work folders named PREFIX* kept, the rest removed."""
     try:
         root = tempfile.gettempdir()
         dirs = [os.path.join(root, d) for d in os.listdir(root)
-                if d.startswith(WORKDIR_PREFIX)]
+                if d.startswith(prefix)]
         dirs = [d for d in dirs if os.path.isdir(d)]
         dirs.sort(key=lambda d: os.path.getmtime(d), reverse=True)
         for d in dirs[keep:]:
@@ -164,7 +170,9 @@ class AutorouteOptionsPanel(wx.Panel):
             "--plane-layer-cost: the layer cost of every inner plane layer in the "
             "fanout, diff-pair and first route steps. Negative keeps signals off "
             "the planes (each stays a solid reference; later passes may cross at "
-            "3.0); positive lets every step cross them. Not 0.")
+            "3.0); positive lets every step cross them. After a kept bus step, "
+            "whose lanes cross the planes, a negative value is 3.0 in every step "
+            "that follows. Not 0.")
         grid.Add(self.plane_layer_cost, 0)
         self.board_rules = wx.CheckBox(self, label="Board's own rules (--board-rules)")
         self.board_rules.SetToolTip(
@@ -184,8 +192,19 @@ class AutorouteOptionsPanel(wx.Panel):
         self.keep_placement = wx.CheckBox(self, label="Keep placement (--keep-placement)")
         self.keep_placement.SetToolTip(
             "No step moves a part: the decap step, which moves decoupling caps off "
-            "the fanout copper, is not run.")
+            "the fanout copper, is not run, nor the step that nudges a fine-pitch "
+            "part onto the routing grid (that board then routes on the fine grid), "
+            "nor the bus step, which moves the parts by its arrays.")
         grid.Add(self.keep_placement, 0, wx.ALIGN_CENTER_VERTICAL)
+        grid.AddSpacer(0)
+        self.bus_step = wx.CheckBox(self, label="Bus step, experimental (--bus-step)")
+        self.bus_step.SetValue(DEFAULT_BUS_STEP)
+        self.bus_step.SetToolTip(
+            "On a board with a ball array, route the buses the bus step finds whole "
+            "(awx/route_bus.py), after the planes and before every fanout; its arrays' "
+            "fanouts then run only if it hands no bus on. Unticked, every array is "
+            "fanned out (--no-bus-step).")
+        grid.Add(self.bus_step, 0, wx.ALIGN_CENTER_VERTICAL)
         grid.AddSpacer(0)
         self.write_fill = wx.CheckBox(self, label="Write filled zones (--write-fill)")
         self.write_fill.SetToolTip(
@@ -193,6 +212,14 @@ class AutorouteOptionsPanel(wx.Panel):
             "it reads no phantom plane opens when opened or graded before a refill.")
         grid.Add(self.write_fill, 0, wx.ALIGN_CENTER_VERTICAL)
         grid.AddSpacer(0)
+        grid.Add(wx.StaticText(self, label="Net priority:"), 0, wx.ALIGN_CENTER_VERTICAL)
+        self.net_priority = wx.TextCtrl(self, size=(160, -1))
+        self.net_priority.SetToolTip(
+            "--net-priority: NET_GLOB:N specs separated by spaces, e.g. "
+            "'CLK*:10 USB_*:5' (default 0). A higher N is routed earlier and "
+            "ripped later in every route step; rip-up stays on for every net. "
+            "Empty = off.")
+        grid.Add(self.net_priority, 0)
         self.SetSizer(grid)
 
     def get_config(self):
@@ -202,7 +229,9 @@ class AutorouteOptionsPanel(wx.Panel):
                 'board_rules': self.board_rules.GetValue(),
                 'floor_first': self.floor_first.GetValue(),
                 'keep_placement': self.keep_placement.GetValue(),
-                'write_fill': self.write_fill.GetValue()}
+                'bus_step': self.bus_step.GetValue(),
+                'write_fill': self.write_fill.GetValue(),
+                'net_priority': self.net_priority.GetValue().strip()}
 
     def set_config(self, cfg):
         try:
@@ -212,9 +241,12 @@ class AutorouteOptionsPanel(wx.Panel):
                 self.effort_factor.SetValue(float(cfg['effort_factor']))
             if 'plane_layer_cost' in cfg:
                 self.plane_layer_cost.SetValue(float(cfg['plane_layer_cost']))
-            for key in ('board_rules', 'floor_first', 'keep_placement', 'write_fill'):
+            for key in ('board_rules', 'floor_first', 'keep_placement', 'bus_step',
+                        'write_fill'):
                 if key in cfg:
                     getattr(self, key).SetValue(bool(cfg[key]))
+            if 'net_priority' in cfg:
+                self.net_priority.SetValue(str(cfg['net_priority'] or ''))
         except (TypeError, ValueError):
             pass  # a malformed saved dict must not break dialog restore
 
@@ -223,7 +255,8 @@ class AutorouteOptionsPanel(wx.Panel):
                          'plane_layer_cost': DEFAULT_PLANE_LAYER_COST,
                          'board_rules': False, 'floor_first': False,
                          'keep_placement': False,
-                         'write_fill': False})
+                         'bus_step': DEFAULT_BUS_STEP,
+                         'write_fill': False, 'net_priority': ''})
 
     def cli_args(self):
         """The options as autoroute.py arguments; raises ValueError for one the
@@ -241,6 +274,15 @@ class AutorouteOptionsPanel(wx.Panel):
         for key in ('board_rules', 'floor_first', 'keep_placement', 'write_fill'):
             if cfg.get(key):
                 args.append('--' + key.replace('_', '-'))
+        # (said only where it differs from the CLI's default, both read from
+        # routing_defaults.BUS_STEP)
+        if bool(cfg.get('bus_step', DEFAULT_BUS_STEP)) != DEFAULT_BUS_STEP:
+            args.append('--bus-step' if cfg.get('bus_step') else '--no-bus-step')
+        if cfg.get('net_priority'):
+            from net_ordering import parse_net_priorities
+            specs = cfg['net_priority'].split()
+            parse_net_priorities(specs)      # ValueError: the CLI would refuse it
+            args += ['--net-priority', *specs]
         return args
 
 
@@ -272,6 +314,7 @@ class AutorouteTab(wx.Panel):
 
     def _reset_run_state(self):
         self.rows = []              # one dict per checklist row
+        self._tail_t = 0.0          # (the last poll of a step's events file)
         self.plan = None
         self.summary = None
         self.decisions = []
@@ -294,8 +337,8 @@ class AutorouteTab(wx.Panel):
                                      size=(-1, 136))
         self.plan_text.SetValue(
             "Run Autorouter routes a snapshot of this board with py_router/"
-            "autoroute.py: it reads the board, plans its chain (planes, fanouts, "
-            "decap clearance, diff pairs, route passes) and shows it here.")
+            "autoroute.py: it reads the board, plans its chain (grid alignment, planes, "
+            "fanouts, decap clearance, diff pairs, route passes) and shows it here.")
         plan_sizer.Add(self.plan_text, 1, wx.EXPAND | wx.ALL, 3)
         left.Add(plan_sizer, 0, wx.EXPAND)
 
@@ -413,38 +456,9 @@ class AutorouteTab(wx.Panel):
 
     def _snapshot(self, workdir):
         """Write the board to WORKDIR/input.kicad_pcb with its project
-        siblings; returns the path, or raises."""
-        staged = os.path.join(workdir, 'input.kicad_pcb')
-        try:
-            from copy_board import SIBLING_EXTS
-        except Exception:                                       # noqa: BLE001
-            SIBLING_EXTS = ('.kicad_pro', '.kicad_prl', '.kicad_dru',
-                            '.design-brief.json')
-        board = None
-        try:
-            import pcbnew
-            board = pcbnew.GetBoard()
-        except Exception:                                       # noqa: BLE001
-            board = None
-        if board is not None:
-            # aSkipSettings: a snapshot; writing a .kicad_pro beside it crashes
-            # on pre-KiCad-10 projects (see swig_gui._stage_live_board). The
-            # siblings come from the board's own files, as the AI tabs stage.
-            import pcbnew
-            # tool_records.save_board keeps the record on the file (#1906)
-            import tool_records
-            tool_records.save_board(pcbnew.SaveBoard, staged, board,
-                                    aSkipSettings=True)
-        elif self.board_filename and os.path.isfile(self.board_filename):
-            shutil.copyfile(self.board_filename, staged)
-        else:
-            raise RuntimeError("no open board and no board file to route")
-        if self.board_filename:
-            stem = os.path.splitext(os.path.abspath(self.board_filename))[0]
-            for ext in SIBLING_EXTS:
-                if os.path.isfile(stem + ext):
-                    shutil.copyfile(stem + ext, os.path.join(workdir, 'input' + ext))
-        return staged
+        siblings; returns the path, or raises (child_run.snapshot_board)."""
+        from .child_run import snapshot_board
+        return snapshot_board(workdir, self.board_filename)
 
     def _on_run(self, event):
         if self.is_running():
@@ -476,12 +490,18 @@ class AutorouteTab(wx.Panel):
         self.output = os.path.join(self.workdir, 'routed.kicad_pcb')
         self.argv = [python_for_subprocess(), '-u', '-X', 'utf8', AUTOROUTE_SCRIPT,
                      staged, self.output] + extra
-        env = dict(os.environ, PYTHONUNBUFFERED='1')
+        # (progress_env: each step prints its engine's progress as KRT_PROGRESS
+        # lines into its log, which _poll_tails follows for the running row)
+        from .child_run import progress_env
+        env = progress_env(dict(os.environ, PYTHONUNBUFFERED='1'))
         kw = {}
         if os.name == 'nt':
             kw['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             kw['start_new_session'] = True
+        # (no App Nap while it runs -- its polls and the tab's own work: app_nap; ended in _finished)
+        from . import app_nap
+        app_nap.hold(self, 'KiCad Routing Tools: autorouter')
         try:
             self._proc = subprocess.Popen(
                 self.argv, cwd=self.workdir, env=env, stdout=subprocess.PIPE,
@@ -489,6 +509,7 @@ class AutorouteTab(wx.Panel):
                 errors='replace', bufsize=1, **kw)
         except OSError as e:
             self._proc = None
+            app_nap.release(self)
             self.set_status(f"Could not start the autorouter: {e}")
             return
         self._stopped = False
@@ -536,17 +557,8 @@ class AutorouteTab(wx.Panel):
         self.stop_btn.Disable()
 
     def _signal(self, sig):
-        p = self._proc
-        if p is None or p.poll() is not None:
-            return
-        try:
-            if os.name == 'nt':
-                subprocess.run(['taskkill', '/T', '/F', '/PID', str(p.pid)],
-                               capture_output=True)
-            else:
-                os.killpg(os.getpgid(p.pid), sig)
-        except (OSError, ProcessLookupError):
-            pass
+        from .child_run import signal_group
+        signal_group(self._proc, sig)
 
     def _on_tick(self, event):
         if not self:
@@ -567,6 +579,7 @@ class AutorouteTab(wx.Panel):
                 done = True
                 break
             changed |= self._handle_line(line)
+        changed |= self._poll_tails()
         if changed:
             self._refresh_list()
         else:
@@ -577,6 +590,27 @@ class AutorouteTab(wx.Panel):
         self._update_status()
         if done:
             self._finished()
+
+    def _poll_tails(self):
+        """Read what a running step's events file (the bus step's) gained,
+        at most once a second; True when a row's live line changed."""
+        now = time.time()
+        if now - self._tail_t < 1.0:
+            return False
+        self._tail_t = now
+        changed = False
+        for row in self.rows:
+            tail = row.get('tail')
+            if tail is not None and row.get('state') == 'running' and tail.poll():
+                row['live'] = tail.live(now)
+                changed = True
+            pt = row.get('ptail')
+            if pt is not None and row.get('state') == 'running' and pt.poll():
+                from .gui_utils import progress_view
+                pct, row['live'] = progress_view(*pt.report)
+                row['frac'] = None if pct is None else pct / 100.0
+                changed = True
+        return changed
 
     # ------------------------------------------------------------ events
 
@@ -628,6 +662,20 @@ class AutorouteTab(wx.Panel):
             self.rows.insert(at, row)
         state = p.get('state')
         row['state'] = state
+        if p.get('events') and row.get('tail') is None:
+            # (the bus step: its progress events, followed while it runs)
+            row['tail'] = bp.EventsTail(p['events'])
+        elif state == 'running' and p.get('log') and row.get('tail') is None:
+            # (any other step: its engine's progress lines in its log)
+            from .child_run import ProgressTail
+            row['ptail'] = ProgressTail(p['log'])
+        if state != 'running' and row.get('tail') is not None:
+            row['tail'].finish(time.time(), 'the step ended')
+            row['live'] = None
+        if state != 'running' and row.get('ptail') is not None:
+            row['ptail'] = None
+            row['live'] = None
+            row['frac'] = None
         for k in ('n', 'cmd', 'log', 'board', 'input', 'rc', 'seconds', 'summary',
                   'result', 'error_tail', 'grade', 'kept', 'reason', 'iterations'):
             if k in p:
@@ -653,6 +701,9 @@ class AutorouteTab(wx.Panel):
         planes = p.get('planes') or []
         lines.append("Planes: " + (", ".join(f"{n} on {lay}" for n, lay in planes)
                                    if planes else "none"))
+        bus_line = bp.plan_bus_line(p.get('bus'))
+        if bus_line:
+            lines.append(bus_line)
         parts = p.get('parts') or []
         line = "Fan out: " + (", ".join(f"{ref} ({tool} {pitch:g} mm)"
                                         for ref, tool, pitch in parts) if parts else "none")
@@ -691,6 +742,8 @@ class AutorouteTab(wx.Panel):
         return row.get('seconds')
 
     def _row_result(self, row):
+        if row.get('state') == 'running' and row.get('live'):
+            return row['live']
         res = row.get('result') or ''
         if row.get('state') == 'pending' and not res:
             res = row.get('what') or ''
@@ -745,12 +798,17 @@ class AutorouteTab(wx.Panel):
             return
         c = self._counts()
         total = len(self.rows) or 1
-        self.progress_bar.SetValue(int(100 * (c['done'] + c['failed'] + c['skipped']) / total))
         running = [r for r in self.rows if r.get('state') == 'running']
+        # (the running step's own fraction, where its progress lines give one)
+        part = sum(r.get('frac') or 0.0 for r in running)
+        self.progress_bar.SetValue(
+            min(100, int(100 * (c['done'] + c['failed'] + c['skipped'] + part) / total)))
         el = _fmt_secs(time.time() - (self.t_start or time.time()))
         if running:
             r = running[0]
             what = f"running {r['tag']} ({_fmt_secs(self._elapsed(r))})"
+            if r.get('ptail') is not None and r.get('live'):
+                what += f": {r['live']}"
         elif self.plan is None:
             what = "analysing the board"
         else:
@@ -811,6 +869,9 @@ class AutorouteTab(wx.Panel):
             out.append("Command: " + " ".join(shlex.quote(str(a)) for a in row['cmd']))
         if row.get('log'):
             out.append(f"Log: {row['log']}")
+        if row.get('tail') is not None and row['tail'].model.latest is not None:
+            out.append("--- the bus step's progress ---")
+            out += row['tail'].lines(time.time())
         if row.get('error_tail'):
             out.append("--- error: the last lines of its log ---")
             out += row['error_tail']
@@ -831,6 +892,8 @@ class AutorouteTab(wx.Panel):
     # ------------------------------------------------------------ finish
 
     def _finished(self):
+        from . import app_nap
+        app_nap.release(self)
         self._timer.Stop()
         proc, self._proc = self._proc, None
         self.returncode = proc.returncode if proc is not None else None
@@ -895,7 +958,8 @@ class AutorouteTab(wx.Panel):
         except OSError:
             pass
         moved = sum(int((r.get('summary') or {}).get('moved') or 0)
-                    for r in self.rows if r.get('tool') == 'decap' and r.get('state') == 'done')
+                    for r in self.rows
+                    if r.get('tool') in ('decap', 'pose') and r.get('state') == 'done')
         open_nets = s.get('open_nets') or []
         lines = [f"Ships {s.get('final_step')} ({s.get('final_tag')}): "
                  f"{s.get('open')} open net(s)"
@@ -905,8 +969,8 @@ class AutorouteTab(wx.Panel):
         if counts:
             lines.append(
                 f"Apply makes the open board match it: {counts['tracks'] + counts['arcs']} "
-                f"track(s), {counts['vias']} via(s), {counts['zones']} zone(s); the decap "
-                f"step moved {moved} part(s). The confirmation lists every change.")
+                f"track(s), {counts['vias']} via(s), {counts['zones']} zone(s); the steps "
+                f"that move parts moved {moved}. The confirmation lists every change.")
         return "\n".join(lines)
 
     # ------------------------------------------------------------- apply

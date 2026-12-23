@@ -7,7 +7,7 @@ during diff pair or single-ended routing, extracted from route.py.
 from __future__ import annotations
 
 import time
-import progress_events as _pe  # KICAD_JSON_PROGRESS: the copper events
+import progress_events as _pev  # KICAD_JSON_PROGRESS: the copper events
 from typing import List, Tuple
 
 from routing_state import (RoutingState, record_net_event, record_rip_ancestry,
@@ -39,6 +39,18 @@ from obstacle_cache import update_net_obstacles_after_routing, refresh_net_obsta
 from diff_pair_custody import (classify_diff_pair_failure, record_casualty,
                                record_pair_diag, blocker_names)
 from terminal_colors import RED, GREEN, RESET
+
+
+def _say_ladder_failed(pcb_data, ripped_items):
+    """#1394 in the reroute loop: the ladder DID find blockers, ripped them
+    and restores them now that the retry still failed -- name them, as the
+    main pass does, so the failure never reads as a box-in with nothing to
+    rip."""
+    names = [(pcb_data.nets[it[0]].name if it[0] in pcb_data.nets else f"Net {it[0]}")
+             for it in ripped_items]
+    print(f"  {RED}ROUTE FAILED - ripping {len(names)} blocker net(s) "
+          f"({', '.join(names[:5])}{', ...' if len(names) > 5 else ''}) "
+          f"did not free a path{RESET}")
 
 
 def run_reroute_loop(
@@ -298,9 +310,9 @@ def run_reroute_loop(
             total_failed = failed_so_far + failed
             failed_str = f" ({total_failed} failed)" if total_failed > 0 else ""
             print(f"\n[REROUTE {route_index}/{current_total}{failed_str}] Re-routing ripped net {ripped_net_name}")
-            if _pe.ENABLED:
-                _pe.sync_all(pcb_data, 'reroute_loop')
-                _pe.net_start(ripped_net_name, route_index, current_total, total_failed, len(reroute_queue), 'reroute_loop')
+            if _pev.ENABLED:
+                _pev.sync_all(pcb_data, 'reroute_loop')
+                _pev.net_start(ripped_net_name, route_index, current_total, total_failed, len(reroute_queue), 'reroute_loop')
 
             # Update progress for reroute
             if progress_callback:
@@ -335,8 +347,8 @@ def run_reroute_loop(
             # neighbor); previously it rerouted blind, so every rip degraded
             # the river. Hoisted above the multipoint split so multipoint
             # members get corridor-spanning main-edge selection + attraction.
-            from bus_detection import bus_attraction_context
-            _attr, _rev = bus_attraction_context(
+            from bus_detection import bus_lane_context
+            _attr, _rev = bus_lane_context(
                 ripped_net_id, getattr(state, 'bus_net_to_group', None),
                 getattr(state, 'bus_corridors', None), routed_net_paths)
             # #572: a ripped forced-link net re-routes its EXACT oracle links
@@ -352,11 +364,11 @@ def run_reroute_loop(
                       f"link(s) (#572 forced edges)")
                 result = route_oracle_links(pcb_data, ripped_net_id, config,
                                             obstacles, _olinks_rr,
-                                            attraction_path=_attr)
+                                            lane_path=_attr)
             elif multipoint_pads:
                 print(f"  Multi-point net with {len(multipoint_pads)} pads - routing main + taps")
                 result = route_multipoint_main(pcb_data, ripped_net_id, config, obstacles, multipoint_pads,
-                                               attraction_path=_attr, state=state)
+                                               lane_path=_attr, state=state)
                 # If Phase 1 succeeded, immediately do Phase 3 (tap routing)
                 if result and not result.get('failed') and result.get('is_multipoint'):
                     main_segments_count = len(result['new_segments'])
@@ -379,7 +391,7 @@ def run_reroute_loop(
                             del state.pending_multipoint_nets[ripped_net_id]
             else:
                 result = route_net_with_obstacles(pcb_data, ripped_net_id, config, obstacles,
-                                                  attraction_path=_attr,
+                                                  lane_path=_attr,
                                                   reverse_direction=_rev)
             elapsed = time.time() - start_time
             total_time += elapsed
@@ -416,8 +428,8 @@ def run_reroute_loop(
                 iterations = result['iterations'] if result else 0
                 total_iterations += iterations
                 print(f"  REROUTE FAILED: ({elapsed:.2f}s) - attempting rip-up and retry...")
-                if _pe.ENABLED:
-                    _pe.net_failed(ripped_net_name, 'reroute_loop', retry='rip-up')
+                if _pev.ENABLED:
+                    _pev.net_failed(ripped_net_name, 'reroute_loop', retry='rip-up')
 
                 # Restore working obstacles before rip-up/retry (in-place approach)
                 if reroute_via_cells is not None and state.working_obstacles is not None:
@@ -623,8 +635,8 @@ def run_reroute_loop(
                                 )
 
                             # Bus attraction for the retry (multipoint too)
-                            from bus_detection import bus_attraction_context
-                            _attr, _rev = bus_attraction_context(
+                            from bus_detection import bus_lane_context
+                            _attr, _rev = bus_lane_context(
                                 ripped_net_id, getattr(state, 'bus_net_to_group', None),
                                 getattr(state, 'bus_corridors', None), routed_net_paths)
                             # #572: forced-link nets retry their EXACT links
@@ -637,10 +649,10 @@ def run_reroute_loop(
                                 retry_result = route_oracle_links(
                                     pcb_data, ripped_net_id, config,
                                     retry_obstacles, _olinks_rt,
-                                    attraction_path=_attr)
+                                    lane_path=_attr)
                             elif retry_multipoint_pads:
                                 retry_result = route_multipoint_main(pcb_data, ripped_net_id, config, retry_obstacles, retry_multipoint_pads,
-                                                                     attraction_path=_attr, state=state)
+                                                                     lane_path=_attr, state=state)
                                 if retry_result and not retry_result.get('failed') and retry_result.get('is_multipoint'):
                                     tap_result = route_multipoint_taps(pcb_data, ripped_net_id, config, retry_obstacles, retry_result)
                                     if tap_result:
@@ -657,7 +669,7 @@ def run_reroute_loop(
                                             del state.pending_multipoint_nets[ripped_net_id]
                             else:
                                 retry_result = route_net_with_obstacles(pcb_data, ripped_net_id, config, retry_obstacles,
-                                                                        attraction_path=_attr,
+                                                                        lane_path=_attr,
                                                                         reverse_direction=_rev)
 
                             if retry_result and not retry_result.get('failed'):
@@ -748,6 +760,7 @@ def run_reroute_loop(
                         # If all N levels failed, restore all ripped nets
                         if not reroute_succeeded and ripped_items:
                             print(f"  {RED}All rip-up attempts failed: Restoring {len(ripped_items)} net(s){RESET}")
+                            _say_ladder_failed(pcb_data, ripped_items)
                             for net_id_tmp, saved_result_tmp, ripped_ids, was_in_results in reversed(ripped_items):
                                 restore_net(net_id_tmp, saved_result_tmp, ripped_ids, was_in_results,
                                            pcb_data, routed_net_ids, routed_net_paths,
@@ -1201,6 +1214,7 @@ def run_reroute_loop(
                         # If all N levels failed, restore all ripped nets
                         if not reroute_succeeded and ripped_items:
                             print(f"  {RED}All rip-up attempts failed: Restoring {len(ripped_items)} net(s){RESET}")
+                            _say_ladder_failed(pcb_data, ripped_items)
                             for net_id_tmp, saved_result_tmp, ripped_ids, was_in_results in reversed(ripped_items):
                                 restore_net(net_id_tmp, saved_result_tmp, ripped_ids, was_in_results,
                                            pcb_data, routed_net_ids, routed_net_paths,

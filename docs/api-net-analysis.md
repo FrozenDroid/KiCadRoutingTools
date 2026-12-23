@@ -17,7 +17,7 @@ import path: `PYTHONPATH=py_router python3 <your script>` (see the
 #### `matches_net_filter`
 
 ```python
-matches_net_filter(net_name: str, patterns: List[str]) -> bool
+matches_net_filter(net_name: str, patterns: List[str], net_names=None) -> bool
 ```
 
 fnmatch-style wildcards (`*`, `?`), with `!` prefix for exclusion. A name
@@ -36,7 +36,13 @@ bus member `D[3]` selects itself, where fnmatch alone reads `[3]` as a class
 such a pattern -- no `*` or `?`, spelling a net in `known_net_names` --
 select that net only (not `D3`); `literal_net_patterns(patterns,
 board_net_names(pcb))` rewrites a filter that way for any fnmatch matcher
-(the fanouts do), and `expand_net_patterns` applies the same rule.
+(the fanouts do), and `expand_net_patterns` applies the same rule. With the
+board's names, a literal with no `/` that is itself a net's WHOLE name names
+that net alone (`named_net`): `ENABLE` is the net `ENABLE`, never also a
+sheet's `TEST/ENABLE`, and `GND` is not also a sheet-local `/Expansion/GND`
+that is a separate net; a name no net carries whole keeps the sheet-path
+reach. `matches_net_filter(name, patterns, net_names)` takes the board's
+names the same way, and every caller holding the board passes them.
 
 #### `expand_net_patterns`
 
@@ -368,11 +374,23 @@ crosses the outline the hop starts at the copper the walk does meet: a
 track end inside the pad or whose round end touches it, the centre of a via
 whose copper overlaps it, or the centre of another passed pad whose copper
 touches it. Changing layer in a drilled pad's barrel costs nothing, as in
-an end pad. The two end pads stay free, and so does a pad whose copper
-touches one of them (#1629: one terminal, such as a module's overlapping
-twin of that pad). Before, such a path read `None` on a connected net. A
-length the track copper alone gives is unchanged: the other pads are not
-attached for it.
+an end pad. Before, such a path read `None` on a connected net. A length
+the track copper alone gives is unchanged: the other pads are not attached
+for it.
+
+The two **end pads**, and a pad whose copper touches one of them (#1629: one
+terminal, such as a module's overlapping twin of that pad), join free where
+a run of track **ends** in or on them -- a track end, or a branch point
+where three or more pieces meet -- and the run is measured as drawn, as
+KiCad measures a run to its end. A node where a run only goes on (two
+pieces: a joint or a bend) is charged its straight distance to the pad's
+centre, and the run is cut where it crosses the pad's outline, so a run
+that goes on to the centre is charged from the outline straight to it --
+the hop KiCad measures for a run that ends at the pad's anchor (#2224).
+So **where a run's segments are split does not change its length**: before,
+a joint on an end pad's edge or inside it was joined free, and one straight
+10 mm lane between two 2 x 1 mm pads read 10, 9 or 8 mm by where its
+segment was split.
 
 For example, a lane that enters a 1.06 x 0.65 mm roundrect pad on a
 45-degree run and leaves it off its centre line through a rounded corner
