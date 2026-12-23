@@ -56,6 +56,10 @@ REGISTRY = {
         'ORACLE_DRC_TIMEOUT on the kicad-cli DRC child. Its expiry is a NAMED '
         'verdict -- the leg reports available/reason/why -- and the memo of it '
         'is CALL-SCOPED, so no answer crosses a call boundary (#713 item 3).'),
+    'py_router/child_group.py': (
+        'hang_detector',
+        "the bound on route.py's retry routes. Its expiry is a NAMED verdict: "
+        'timed_out, on which the caller ships the first route.'),
     'py_router/kicad_exact_fill.py': (
         'hang_detector',
         'EXACT_FILL_TIMEOUT on the pcbnew ZONE_FILLER child, plus a 120 s '
