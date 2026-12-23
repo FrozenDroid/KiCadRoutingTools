@@ -121,7 +121,7 @@ def route_and_grade(tmp, name, board, cli):
     out = os.path.join(tmp, name + '.routed.kicad_pcb')
     rc, log = py('py_router/route.py', board, out, '--nets', '*', '--layers', 'F.Cu', 'B.Cu',
                  '--escalation', 'off', '--no-fix-drc-settings')
-    ok(f'{name}: route.py exit 0', rc == 0, f'exit {rc}')
+    ok(f'{name}: route.py exit 0, or 4 for a plane left split', rc in (0, 4), f'exit {rc}')
     run_utils.evidence(out, f'routed {name}')
     pcb = parse(out)
     census = rule_area_audit(pcb, pcb.segments, pcb.vias)
