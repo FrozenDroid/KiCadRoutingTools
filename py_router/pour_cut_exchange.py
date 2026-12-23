@@ -182,7 +182,7 @@ def repair_cut_pieces(board_file, links, movable, config, project_from=None, net
         pcb = _quiet(parse_kicad_pcb, board_file)
         poured = {pcb.nets[z.net_id].name for z in pour_zones(pcb.zones or ()) if z.net_id in pcb.nets}
         names = [n for n in names if n in poured]
-        if not names:
+        if not names or (cancel_check is not None and cancel_check()):
             return out
         isl, st = _quiet(refill_islands_ex, board_file, project_from=src)
         if not getattr(st, 'ok', False) or isl is None:

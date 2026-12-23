@@ -40,8 +40,8 @@ places still block the island (`blocking`), because a route across it would
 be undone or would never be compared with a way round: the joined piece the
 cut-pour repair holds (pour_cut_exchange), the base map of a plan
 (plan_together.plan_base; a net it boxes in goes to the priced search), and
-a run with `KICAD_POUR_BARRIER_BLOCK=1`, which awx/route_bus.py sets because
-it throws away a run that cut a pour.
+a run with `KICAD_POUR_BARRIER_BLOCK=1`, which the bus step sets
+(awx_settings.ROUTER_ENV) because it throws away a run that cut a pour.
 
 Copper laid off the priced search follows the same order. The pad taps'
 via search tries the sites clear of every barrier first

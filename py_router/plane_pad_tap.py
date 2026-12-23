@@ -1982,12 +1982,18 @@ def _tap_breaks_hole_rule(config: GridRouteConfig, pcb_data: PCBData, net_id: in
 
 
 def _tap_cuts_barrier(config: GridRouteConfig, pcb_data: PCBData, net_id: int,
-                      result: TapResult, pad: Optional[Pad] = None) -> Optional[str]:
+                      result: TapResult, pad: Optional[Pad] = None,
+                      walls: bool = False) -> Optional[str]:
     """The net of a pour barrier (#1260) a tap's new copper enters, else None.
     The part of the via -> pad trace lying on `pad`'s own copper is not
-    measured: the pour already clears the pad there."""
-    if not getattr(config, 'pour_barriers', None):
+    measured: the pour already clears the pad there. `walls`: ask only of the
+    barriers marked 'block' (pour_guard.blocking)."""
+    barriers = [b for b in getattr(config, 'pour_barriers', None) or ()
+                if b.get('block') or not walls]
+    if not barriers:
         return None
+    if walls:
+        config = replace(config, pour_barriers=barriers)
     from pour_guard import barrier_entered
     return barrier_entered(config, pcb_data, *_tap_copper(net_id, result),
                            own_pads=(pad,) if pad is not None else ())
@@ -2033,8 +2039,8 @@ def tap_pad_with_escalation(
     last_failure = TapResult(success=False)
     ko_refused: List[Dict] = []     # the last rung a net keep-out refused
     # #1260: (barrier net, result, its clearance note) of the first rung
-    # whose tap passed every other check but enters a pour barrier, kept for
-    # when no rung finds a tap clear of every barrier
+    # whose tap passed every other check but enters a priced pour barrier,
+    # kept for when no rung finds a tap clear of every barrier
     cutting = None
     hole_refused = ''               # #1853: the last rung a hole rule refused
     if try_default:
@@ -2059,7 +2065,8 @@ def tap_pad_with_escalation(
             result.clearance_used = config.clearance
             _cut = _tap_cuts_barrier(config, pcb_data, net_id, result, pad)
             if _cut:
-                if cutting is None:
+                if cutting is None and not _tap_cuts_barrier(
+                        config, pcb_data, net_id, result, pad, walls=True):
                     cutting = (_cut, result, lambda: note_clearance_used(
                         pcb_data, config.clearance))
                 result = TapResult(success=False)
@@ -2142,7 +2149,9 @@ def tap_pad_with_escalation(
                 _cut = _tap_cuts_barrier(fine_config, pcb_data, net_id, result,
                                          pad)
                 if _cut:
-                    if cutting is None:
+                    if cutting is None and not _tap_cuts_barrier(
+                            fine_config, pcb_data, net_id, result, pad,
+                            walls=True):
                         cutting = (_cut, result, _note)
                     result = TapResult(success=False)
             if result.success:
@@ -2151,7 +2160,7 @@ def tap_pad_with_escalation(
             last_failure = result
 
     if cutting is not None:
-        # #1260: a barrier island is priced, not walled. No rung found a tap
+        # #1260: these barrier islands are priced, not walled. No rung found a tap
         # clear of every barrier, so the first one that enters one is kept.
         _net, result, _note = cutting
         print(f"    tap of {pad.component_ref}.{pad.pad_number}: no tap keeps "

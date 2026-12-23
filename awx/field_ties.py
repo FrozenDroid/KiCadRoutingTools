@@ -387,7 +387,7 @@ def _pass(field, nets, pads, wayouts, within=None, outer=False, bare_outer=False
                 '--grid-step', str(2 * R.grid), '--track-width', str(R.fan_track),
                 '--clearance-ceiling', str(R.clearance), '--via-size', str(R.via_size),
                 '--via-drill', str(R.via_drill), '--layers', *layers]
-        env_ = awx_settings.environ()
+        env_ = {**awx_settings.environ(), **awx_settings.ROUTER_ENV}
         if together:
             # (the pass's nets of few pads planned together before any is routed, and a rail of the packs with them --
             # lay_after: a pack's stubs and its rail side share a third of a millimetre)

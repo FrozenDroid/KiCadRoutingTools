@@ -3031,7 +3031,7 @@ def _router_step(board, step_out, step_json, code, sj, grp, router, k, inproc, l
         t = time.time()
         rc = wr.run([checker('route.py'), inp, out, '--nets', *net_patterns(sorted(which), keys), *args,
                      '--json-out', os.path.join(work, f'{tag}.json')],
-                    {**awx_settings.environ(), 'KICAD_POUR_BARRIER_BLOCK': '1', **(env or {})},
+                    {**awx_settings.environ(), **awx_settings.ROUTER_ENV, **(env or {})},
                     log_path=os.path.join(work, f'{tag}.log'), own_process=True)[0]
         secs['route'] += time.time() - t
         if not os.path.isfile(out):
@@ -3166,7 +3166,8 @@ def _router_step(board, step_out, step_json, code, sj, grp, router, k, inproc, l
         t = time.time()
         wr.run([checker('route.py'), base_n, out_n, '--nets', *net_patterns(sorted(names), keys), *args,
                 '--json-out', os.path.join(work, f'r{r}_boxed.json')],
-               {**awx_settings.environ(), 'KICAD_RIP_PREEXISTING': '0', 'KICAD_RECONCILE_RIP_ESCALATION': '0'},
+               {**awx_settings.environ(), **awx_settings.ROUTER_ENV, 'KICAD_RIP_PREEXISTING': '0',
+                'KICAD_RECONCILE_RIP_ESCALATION': '0'},
                log_path=os.path.join(work, f'r{r}_boxed.log'), own_process=True)
         secs['route'] += time.time() - t
         # (no way kept that was laid round copper the lay does not have: route.py took up or moved another net's)

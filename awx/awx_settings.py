@@ -35,6 +35,10 @@ CHAIN_ENV = {
     'KICAD_RESCUE_TRIES_BY_PARTS': '1',
 }
 
+#: WHAT EVERY ROUTE.PY CALL OF THE BUS STEP RUNS WITH: a pour island of a net outside the call blocks (#1260). The
+#: step throws away a run that cut a pour, so a net whose only way is across one is better left open
+ROUTER_ENV = {'KICAD_POUR_BARRIER_BLOCK': '1'}
+
 _GIVEN = []                 # a stack of the values given: the innermost answers
 # the names read while a stage runs in this process and its run is recorded (stage_memo): each set gets every name
 # asked for, and '*' for a copy of them all

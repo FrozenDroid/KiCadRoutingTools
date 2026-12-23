@@ -2,7 +2,7 @@
 """Where a pour barrier (#1260) blocks instead of costing extra.
 
 A run prices the pour islands that it could only cut, and a route may cross
-one. Three places block them (pour_guard.blocking):
+one. These block them (pour_guard.blocking):
 
   * the cut-pour repair (pour_cut_exchange) holds the joined piece while it
     moves the route that cut it. With a price, SIG's straight way across the
@@ -11,8 +11,11 @@ one. Three places block them (pour_guard.blocking):
   * the base map of a KICAD_PLAN_TOGETHER plan, which reads no prices: the
     plan takes both nets round the pour;
   * a run with KICAD_POUR_BARRIER_BLOCK=1: SIG2, whose only way is across the
-    pour, stays open, and no pour_cuts row is written (awx/route_bus.py throws
-    away a run with such a row).
+    pour, stays open, and no pour_cuts row is written. The bus step sets it
+    for its route.py calls (awx_settings.ROUTER_ENV), because it throws away a
+    run with such a row;
+  * a pad tap, which keeps a via inside a priced island as its last resort.
+    With a blocked one the pad stays untapped.
 
     python3 tests/test_1260_blocking_pour_barriers.py
 """
@@ -161,11 +164,61 @@ def test_knob_leaves_the_net_open(tmp):
           str(mins))
 
 
+def test_tap_stays_out_of_a_blocked_island(tmp):
+    import pour_guard
+    import single_ended_routing as ser
+    from routing_config import GridCoord, GridRouteConfig
+    t = guard_board
+    # every site the escape of J1's pad reaches lies in this island
+    poly = [(1, 11), (9, 11), (9, 19), (1, 19)]
+    barrier = {'net': 'ZONE_NET', 'layer': 'F.Cu', 'polygons': [poly], 'clearance': None}
+
+    def escape(barriers):
+        pcb = t._parsed(tmp, 'full')
+        cfg = GridRouteConfig(track_width=0.2, clearance=0.2, via_size=0.6, via_drill=0.3,
+                              grid_step=0.05, layers=['F.Cu', 'B.Cu'])
+        cfg.same_net_pad_clearance = 0.1        # no in-pad via: the escape runs
+        cfg.pour_barriers = barriers
+        with contextlib.redirect_stdout(io.StringIO()):
+            return ser._place_shrunk_via_in_pad_impl(
+                pcb.footprints['J1'].pads[0], None, cfg, pcb, t._ids(pcb)['SIG'],
+                GridCoord(0.05), cfg.layers)
+
+    real = pour_guard.barrier_via_site_filter
+    pour_guard.barrier_via_site_filter = lambda *a, **k: None
+    try:
+        priced, blocked = escape([barrier]), escape(pour_guard.blocking([barrier]))
+    finally:
+        pour_guard.barrier_via_site_filter = real
+    check("control: a tap cuts a priced island as its last resort", priced is not None)
+    check("...and not a blocked one", blocked is None, str(blocked and blocked[0]))
+
+
+def test_bus_step_blocks():
+    """Every route.py run of the bus step has the knob: the calls of
+    awx/route_bus.py and the tie pass of awx/field_ties.py."""
+    awx = os.path.join(ROOT, 'awx')
+    sys.path.insert(0, awx)
+    import awx_settings
+    check("the bus step's setting is the knob",
+          awx_settings.ROUTER_ENV == {'KICAD_POUR_BARRIER_BLOCK': '1'})
+    src = open(os.path.join(awx, 'route_bus.py'), encoding='utf-8').read()
+    calls = [m.start() for m in re.finditer(r"\[checker\('route\.py'\)", src)]
+    check("...and each route.py call of route_bus.py has it",
+          len(calls) >= 2 and all('awx_settings.ROUTER_ENV' in src[i:i + 900] for i in calls),
+          str(len(calls)))
+    src = open(os.path.join(awx, 'field_ties.py'), encoding='utf-8').read()
+    i = src.index("os.path.join(PYR, 'route.py'), src")
+    check("...and field_ties._pass", 'awx_settings.ROUTER_ENV' in src[i:src.index('subprocess.run(argv', i)])
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         test_repair_goes_round_the_joined_piece(tmp)
         test_plan_goes_round_the_pour(tmp)
         test_knob_leaves_the_net_open(tmp)
+        test_tap_stays_out_of_a_blocked_island(tmp)
+    test_bus_step_blocks()
     print(f"FAILED: {failures}" if failures else "ALL OK")
     return 1 if failures else 0
 
