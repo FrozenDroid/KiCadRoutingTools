@@ -679,6 +679,13 @@ on the corpus.
 | `neckdown_length` | `2.5` | Length of the pad-entry zone at each pad end: the power width capped at the pad's short side where it fits, narrow only where it does not (#1318). Under `--escalation off` capped at `PAD_ENTRY_NECK_MM` less `neckdown_taper_length` (#1452) |
 | `neckdown_taper_length` | `0.5` | Taper from narrow to full width (0 = abrupt) |
 
+### Branch necks
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `branch_necks` | `False` | `--branch-necks`: under `--escalation off`, an edge to a pad that no other pad of the net joins may run narrow beyond the pad entry |
+| `feed_pads` | `frozenset()` | `--feed-pad`: the (reference, pad number) pairs that never get a branch |
+
 ### Clearance details and DRC margins
 
 | Field | Default | Meaning |

@@ -12990,7 +12990,9 @@ For differential pair routing, use route_diff.py:
                              "guide copper would break clearance routes without it. --json-out "
                              "lists each net's outcome under guide_plan. Format: the docstring "
                              "of py_router/guide_plan.py")
-    parser.add_argument("--guide-plan-skip", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--guide-plan-skip", default=None, metavar="NETS",
+                        help="Internal: --guide-plan's second route passes the nets (comma-separated) "
+                             "whose guides it leaves out")
     parser.add_argument("--mask-keepouts", action=argparse.BooleanOptionalAction,
                         default=defaults.MASK_KEEPOUTS,
                         help="Keep new copper out from under F.Mask/B.Mask artwork and footprint "
