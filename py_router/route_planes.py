@@ -220,23 +220,11 @@ def find_via_position(
     # Collect all valid via positions, sorted by distance
     valid_positions = []
 
-    # Open via cells within the search radius. The Rust obstacle map returns
-    # every non-via-blocked cell nearest-first in one batched FFI call
-    # (grid_router 0.16.0), replacing an O(radius^2) per-cell is_via_blocked()
-    # spiral - the wide-radius plane-tap search was thousands of FFI calls. Fall
-    # back to the spiral if the binary predates the batch query.
-    if hasattr(obstacles, 'open_via_cells_within'):
-        open_cells = obstacles.open_via_cells_within(pad_gx, pad_gy, max_radius_grid)
-    else:
-        open_cells = []
-        for radius in range(1, max_radius_grid + 1):
-            for dx in range(-radius, radius + 1):
-                for dy in range(-radius, radius + 1):
-                    if abs(dx) != radius and abs(dy) != radius:
-                        continue
-                    gx, gy = pad_gx + dx, pad_gy + dy
-                    if not obstacles.is_via_blocked(gx, gy):
-                        open_cells.append((gx, gy))
+    # Open via cells within the search radius: the Rust obstacle map returns
+    # every non-via-blocked cell nearest-first in one batched FFI call, where a
+    # per-cell is_via_blocked() spiral was thousands of calls on the wide-radius
+    # plane-tap search.
+    open_cells = obstacles.open_via_cells_within(pad_gx, pad_gy, max_radius_grid)
 
     # Thin candidate via sites to ~1 per via-radius bin (#263). A wide forced-via
     # search (max_search_radius 10mm at 0.05 grid = ~125k cells) otherwise
@@ -507,11 +495,23 @@ def _path_to_segments(path, via_pos, pad, pad_layer, net_id, config, coord,
     the pad end.
     """
     segments = []
+    # #2228: an exact end lying ON the path's end leg, short of the grid end,
+    # ends the leg there instead of overshooting and stubbing back along it.
+    from single_ended_routing import _exact_end_on_terminal_leg
+    pts = [coord.to_float(p[0], p[1]) for p in path]
+    pad_pt = (pad.global_x, pad.global_y)
+    merge_start = (len(pts) >= 2 and
+                   _exact_end_on_terminal_leg(pts[1], pts[0], tuple(via_pos)))
+    if merge_start:
+        pts[0] = tuple(via_pos)
+    merge_end = (len(pts) >= 2 and
+                 _exact_end_on_terminal_leg(pts[-2], pts[-1], pad_pt))
+    if merge_end:
+        pts[-1] = pad_pt
 
     # Add connecting segment from via to first path point
-    if path:
-        first_gx, first_gy, _ = path[0]
-        first_x, first_y = coord.to_float(first_gx, first_gy)
+    if path and not merge_start:
+        first_x, first_y = pts[0]
         if abs(via_pos[0] - first_x) > 0.001 or abs(via_pos[1] - first_y) > 0.001:
             segments.append({
                 'start': via_pos,
@@ -523,11 +523,8 @@ def _path_to_segments(path, via_pos, pad, pad_layer, net_id, config, coord,
 
     # Convert path points to segments
     for i in range(len(path) - 1):
-        gx1, gy1, _ = path[i]
-        gx2, gy2, _ = path[i + 1]
-
-        x1, y1 = coord.to_float(gx1, gy1)
-        x2, y2 = coord.to_float(gx2, gy2)
+        x1, y1 = pts[i]
+        x2, y2 = pts[i + 1]
 
         if (x1, y1) != (x2, y2):
             segments.append({
@@ -539,9 +536,8 @@ def _path_to_segments(path, via_pos, pad, pad_layer, net_id, config, coord,
             })
 
     # Add connecting segment from last path point to pad center
-    if path:
-        last_gx, last_gy, _ = path[-1]
-        last_x, last_y = coord.to_float(last_gx, last_gy)
+    if path and not merge_end:
+        last_x, last_y = pts[-1]
         if abs(pad.global_x - last_x) > 0.001 or abs(pad.global_y - last_y) > 0.001:
             segments.append({
                 'start': (last_x, last_y),
@@ -562,7 +558,14 @@ def _bound_tap_neck(segments, net_id, pad_layer, config, pcb_data=None):
         return segments
     if not segments or net_w <= config.track_width + 1e-9:
         return segments
-
+    # a custom rule (.kicad_dru) holds the tap as every descent: the pad is
+    # reported unconnected rather than tapped below it
+    rule_min, rule = (config.custom_track_min(net_id, pad_layer)
+                      if hasattr(config, 'custom_track_min') else (None, None))
+    if rule_min and config.track_width < rule_min - 1e-9:
+        print(f"    {YELLOW}plane tap for net {net_id} refused: .kicad_dru rule '{rule}' "
+              f"holds it at {rule_min:g}mm, above the {config.track_width:g}mm tap{RESET}")
+        return None
     from fab_tiers import may_narrow, note_narrowing
     allowance = defaults.PAD_ENTRY_NECK_MM
     length = sum(math.hypot(s['end'][0] - s['start'][0], s['end'][1] - s['start'][1])
@@ -2927,6 +2930,7 @@ def _stitch_plane_area_vias(
         models_by_layer: Dict[str, List[Tuple]] = {}
         for layer in layers:
             zsrc = [SimpleNamespace(net_id=net_id, layer=layer,
+                                    priority=zd.get('priority', 0),
                                     clearance=zd.get('clearance'),
                                     min_thickness=zd.get('min_thickness'),
                                     polygon=zd.get('polygon_points'))
@@ -3357,6 +3361,7 @@ def create_plane(
     board_edge_clearance: float = defaults.PLANE_EDGE_CLEARANCE,
     voronoi_seed_interval: float = defaults.VORONOI_SEED_INTERVAL,
     plane_max_iterations: int = defaults.MAX_ITERATIONS,
+    thermal_pad_min: float = defaults.THERMAL_PAD_MIN_MM,
     debug_lines: bool = False,
     layer_costs: Optional[List[float]] = None,
     power_nets: Optional[List[str]] = None,
@@ -3397,6 +3402,9 @@ def create_plane(
         voronoi_seed_interval: Longest gap between a spine's Voronoi seeds on a shared
             layer (mm); see _spine_samples.
         plane_max_iterations: Max A* iterations for routing a shared layer's spines.
+        thermal_pad_min: Smallest exposed pad (mm, both axes) that gets a thermal
+            via array (#487, #1975). An exposed pad below it is named in the
+            output and deferred to the route step like any other plane pad.
         same_net_pad_clearance: Edge-to-edge clearance (mm) between stitching vias and
             same-net pads. -1 (default) allows via-in-pad placement. Any value >= 0
             forces vias to be placed outside same-net pads with that much clearance.
@@ -3864,9 +3872,25 @@ def create_plane(
         # without drawing traces and nothing else in the chain places one.
         _therm = [pd for pd in target_pads
                   if pd['type'] == 'via_needed' and thermal_vias
-                  and is_thermal_pad(pd['pad'], pcb_data)]
+                  and is_thermal_pad(pd['pad'], pcb_data, thermal_pad_min)]
         _skip = [pd for pd in target_pads
                  if pd['type'] == 'via_needed' and pd not in _therm]
+        if thermal_vias:
+            # #1975: name each exposed pad refused for its size alone, so a
+            # small QFN/DFN pad does not vanish into the deferred count. The
+            # footprint's largest pad only: at size 0 a footprint NAMED for
+            # its exposed pad (-1EP, ...) passes is_thermal_pad on every pin.
+            for pd in _skip:
+                _p = pd['pad']
+                _fp = pcb_data.footprints.get(_p.component_ref or '')
+                _big = max((q.size_x * q.size_y for q in getattr(_fp, 'pads', ())
+                            if q.pad_type != 'np_thru_hole'), default=0.0)
+                if (_p.size_x * _p.size_y >= _big - 1e-9
+                        and is_thermal_pad(_p, pcb_data, 0.0)):
+                    print(f"  {_p.component_ref}.{_p.pad_number} "
+                          f"({_p.size_x:.2f}x{_p.size_y:.2f}mm) is an exposed "
+                          f"pad under --thermal-pad-min {thermal_pad_min:g}mm: "
+                          f"no via array, deferred to the route step")
         target_pads = [pd for pd in target_pads
                        if pd['type'] != 'via_needed'] + _therm
         if _therm:
@@ -4609,9 +4633,13 @@ Examples:
     parser.add_argument("--min-thickness", type=float, default=defaults.PLANE_MIN_THICKNESS, help="Minimum zone copper thickness in mm (default: 0.1)")
     parser.add_argument("--thermal-vias", action=argparse.BooleanOptionalAction,
                         default=defaults.THERMAL_VIAS,
-                        help="Via ARRAY over exposed/thermal pads (SMD plane-net pads wider than "
-                             f"{defaults.THERMAL_PAD_MIN_MM}mm both axes) instead of one shared "
+                        help="Via ARRAY over exposed/thermal pads (SMD plane-net pads at least "
+                             "--thermal-pad-min wide in both axes) instead of one shared "
                              "via (#487). ON by default; --no-thermal-vias disables")
+    parser.add_argument("--thermal-pad-min", type=float, default=defaults.THERMAL_PAD_MIN_MM,
+                        help="Smallest exposed pad, in mm on both axes, that gets a thermal via "
+                             f"array (default: {defaults.THERMAL_PAD_MIN_MM}). An exposed pad "
+                             "below it is named in the output (#1975)")
     parser.add_argument("--thermal-relief", action="store_true",
                         help="Connect pads to the pour with thermal-relief spokes instead of "
                              "solid copper (#487: the writer always supported it; nothing could ask)")
@@ -4734,6 +4762,9 @@ Examples:
     from list_nets import (board_default_netclass_clearance, board_default_netclass_param,
                            resolve_cli_floor)
     _vs_explicit = args.via_size is not None or args.via_drill is not None
+    # #2113: an EXPLICIT pair (both given) -- its own ring caps the board
+    # ring held when the fab floor pins it (fab_tiers.resolve_via_pair)
+    _vp_explicit = args.via_size is not None and args.via_drill is not None
     for _pname, _nckey, _fallback in (('track_width', 'track_width', defaults.TRACK_WIDTH),
                                       ('via_size', 'via_diameter', defaults.VIA_SIZE),
                                       ('via_drill', 'via_drill', defaults.VIA_DRILL)):
@@ -4785,6 +4816,7 @@ Examples:
     __import__('fab_tiers').set_policy_from_args(args, args.input_file)  # #857
     _pinned_floors = enforce_fab_floors(
         count_copper_layers_in_file(args.input_file),
+        via_explicit=_vp_explicit,
         track_width=getattr(args, 'track_width', None),
         clearance=getattr(args, 'clearance', None),
         clearance_ceiling=getattr(args, 'clearance_ceiling', None),
@@ -4886,13 +4918,16 @@ Examples:
         print(f"Loaded per-net clearances for {len(_explicit_nc)}/{len(_nc_nets)} nets "
               f"from {args.net_clearances}")
 
-    # The engine's cooperative `cancel_check` / `progress_callback` are the
-    # GUI's (the planes tab's Cancel button); the CLI passes neither. There is
-    # deliberately no wall-clock budget -- no result this tool produces may
-    # depend on timing.
+    # The engine's cooperative `cancel_check` is the GUI's (the planes tab's
+    # Cancel button); the CLI passes none, and its `progress_callback` only
+    # under KICAD_PROGRESS_LINES (KRT_PROGRESS lines for a front-end running
+    # this as a child). There is deliberately no wall-clock budget -- no
+    # result this tool produces may depend on timing.
+    from progress_stages import line_callback
     create_plane(
         input_file=args.input_file,
         output_file=args.output_file,
+        progress_callback=line_callback(),
         ripup_blocker_select=args.ripup_blocker_select,
         net_names=net_names,
         plane_layers=plane_layers,
@@ -4920,6 +4955,7 @@ Examples:
         board_edge_clearance=args.board_edge_clearance,
         voronoi_seed_interval=args.voronoi_seed_interval,
         plane_max_iterations=args.plane_max_iterations,
+        thermal_pad_min=args.thermal_pad_min,
         debug_lines=args.debug_lines,
         layer_costs=args.layer_costs,
         power_nets=args.power_nets,

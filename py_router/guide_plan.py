@@ -655,7 +655,7 @@ class _Clearance:
             return (x, y, x, y, cl, own)
         if self.keepout_gate is not None:
             why = self.keepout_gate(vias=[Via(x=x, y=y, size=r.via_size, drill=r.via_drill,
-                                              layers=[cl[0], cl[-1]], net_id=nid)])
+                                              layers=['F.Cu', 'B.Cu'], net_id=nid)])
             if why:
                 return (x, y, x, y, cl, f"a keep-out ({why})")
         return None
@@ -935,7 +935,7 @@ def lay_guides(guides: List[Guide], pcb_data, *, run_nets, routing_layers,
                 guide_owner[id(s)] = g.name
             for (x, y) in nc.vias:
                 v = Via(x=x, y=y, size=r.via_size, drill=r.via_drill,
-                        layers=[copper_layers[0], copper_layers[-1]], net_id=nid)
+                        layers=['F.Cu', 'B.Cu'], net_id=nid)
                 view.vias.append(v)
                 guide_owner[id(v)] = g.name
             laid[net] = nc
@@ -975,7 +975,6 @@ def write_staged_board(input_file: str, staged_file: str, lay: LayResult,
     from copy_board import copy_siblings
     from kicad_writer import add_tracks_and_vias_to_pcb
     name_to_id = {n.name: nid for nid, n in pcb_data.nets.items()}
-    copper_layers = list(pcb_data.board_info.copper_layers or ['F.Cu', 'B.Cu'])
     tracks, vias = [], []
     for net, nc in lay.copper.items():
         r, nid = lay.rules[net], name_to_id[net]
@@ -984,7 +983,7 @@ def write_staged_board(input_file: str, staged_file: str, lay: LayResult,
                            'layer': layer, 'net_id': nid})
         for (x, y) in nc.vias:
             vias.append({'x': x, 'y': y, 'size': r.via_size, 'drill': r.via_drill,
-                         'layers': [copper_layers[0], copper_layers[-1]], 'net_id': nid})
+                         'layers': ['F.Cu', 'B.Cu'], 'net_id': nid})
     copy_siblings(input_file, staged_file)
     if not add_tracks_and_vias_to_pcb(input_file, staged_file, tracks, vias,
                                       net_id_to_name={nid: n.name for nid, n

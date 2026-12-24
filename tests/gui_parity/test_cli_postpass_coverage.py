@@ -98,11 +98,23 @@ REGISTRY = {
     # (ai_plan._write_drc_floors) and each manual step
     # (gui_utils.update_live_drc_floors) persist in the GUI.
     'persist_pour_served_pads': ['_write_drc_floors', 'update_live_drc_floors'],
+    # The parts qfn_fanout's lattice method laid (the engine notes them), so a
+    # later fanout step lays them no more: qfn_fanout's main persists them into
+    # the output project, the GUI at the same two step boundaries as #678's.
+    'persist_qfn_lattice_parts': ['_write_drc_floors', 'update_live_drc_floors'],
+    # A rung the QFN lattice method kept: qfn_fanout's main declares its net
+    # class in the output project after the floor writeback; the fanout tab's
+    # apply declares the same plan on the live board at its writeback.
+    'declare_rung_classes': ['declare_lattice_rungs_live'],
     # #1807: the improvement gate's record of a step's net trade (the gate
     # notes it inside batch_route on both fronts); route.py's main persists it
     # into the output project, the Route tab's apply and the shared GUI record
     # writer onto the live board.
     'persist_lap_history': ['persist_lap_history'],
+    # --defer-audits: the record of the audits a route step left to the
+    # chain's last route step (batch_route notes it on both fronts); written
+    # at the same step boundaries as the gate's trade record.
+    'persist_deferred_audits': ['persist_deferred_audits'],
     # GND return vias near signal vias
     'add_gnd_vias_to_existing_board': ['add_gnd_vias_to_existing_board'],
     # run-6 fix 1.7: castellated-landing retract (route.py + both plane
@@ -159,6 +171,14 @@ REGISTRY = {
 # one predicate kicad_parser.footprint_copper_is_functional rather than each
 # counting pads its own way, and tests/test_908_writer_owner_gate.py measures
 # the two fronts against each other on real boards.
+#
+# The text twin (#2104) is the same shape: kicad_writer.
+# move_copper_text_to_silkscreen in the writers (output_writer, kicad_writer,
+# plane_io), gui_utils.move_copper_text_off_copper_board on EVERY GUI apply
+# path (swig_gui, planes_gui, differential_gui and fanout_gui, each gated on
+# the shared "Move copper text" box), one mapping
+# kicad_parser.copper_text_destination, and
+# tests/gui_parity/test_2104_copper_text_gui.py measuring the fronts.
 #
 # OPEN GAP (2026-07-28): kicad_writer.strip_zero_length_edge_cuts sits in exactly
 # that position -- wired into output_writer / plane_io / kicad_writer beside the

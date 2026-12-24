@@ -494,13 +494,41 @@ _CIRCLE_OFFSETS_CACHE: Dict[Tuple[int, float], "np.ndarray"] = {}
 GRID_TIE_EPS = 1e-6
 
 
+_GRID_ROUTER = None
+
+
+def _kernels():
+    """grid_router, imported on first use so modules that never build a
+    capsule do not need the extension. Both capsule forms are computed there
+    (geometry_kernels.capsule_spans / capsule_cells): the same predicate as
+    _capsule_mask below, bit for bit, without the per-call numpy setup that
+    dominated a cache miss."""
+    global _GRID_ROUTER
+    if _GRID_ROUTER is None:
+        # The extension lives in rust_router/; put it on the path the way
+        # obstacle_map does, so callers that never import a routing module
+        # (check_connected, the cleanup passes, tests) can load it too.
+        import os
+        import sys
+        rust_dir = os.path.abspath(os.path.join(
+            os.path.dirname(__file__), '..', 'rust_router'))
+        if rust_dir not in sys.path:
+            sys.path.insert(0, rust_dir)
+        import rust_alloc  # noqa: F401  # issue #419: before grid_router loads
+        import grid_router
+        _GRID_ROUTER = grid_router
+    return _GRID_ROUTER
+
+
 def _capsule_mask(x1: float, y1: float, x2: float, y2: float,
                   margin: float, grid_step: float):
     """(xs, ys, mask) for the capsule around (x1,y1)-(x2,y2).
 
-    THE predicate, in one place: both segment_blocked_cells_array and
-    segment_blocked_spans derive from this, so the cell form and the span form
-    can never disagree about membership.
+    THE predicate, as the reference: segment_blocked_cells_array and
+    segment_blocked_spans compute it in grid_router (capsule_cells /
+    capsule_spans, one shared Rust loop, so the cell form and the span form
+    can never disagree about membership); tests/test_geometry_kernels.py
+    holds both to this function bit for bit.
 
     Boundary cells are resolved OPEN via `GRID_TIE_EPS` (see above), which
     makes membership independent of where the capsule sits on the board.
@@ -558,22 +586,7 @@ def segment_blocked_spans(x1: float, y1: float, x2: float, y2: float,
     if cached is not None:
         _SEG_SPAN_CACHE.move_to_end(key)
         return cached
-    xs, ys, _gxg, _gyg, mask = _capsule_mask(x1, y1, x2, y2, margin, grid_step)
-    any_col = mask.any(axis=1)
-    sel = np.flatnonzero(any_col)
-    if sel.size:
-        lo = mask.argmax(axis=1)[sel]
-        hi = mask.shape[1] - 1 - mask[:, ::-1].argmax(axis=1)[sel]
-        out = np.empty((sel.size, 3), dtype=np.int32)
-        out[:, 0] = xs[sel]
-        out[:, 1] = ys[lo]
-        out[:, 2] = ys[hi]
-        # Convexity says each column is contiguous; verify rather than trust,
-        # because a non-contiguous column would silently BLOCK EXTRA cells.
-        if int((out[:, 2] - out[:, 1] + 1).sum()) != int(mask.sum()):
-            raise AssertionError("capsule column not contiguous")
-    else:
-        out = np.empty((0, 3), dtype=np.int32)
+    out = _kernels().capsule_spans(x1, y1, x2, y2, margin, grid_step, GRID_TIE_EPS)
     out.setflags(write=False)
     _SEG_SPAN_CACHE[key] = out
     _SEG_SPAN_ROWS += len(out)
@@ -609,10 +622,7 @@ def segment_blocked_cells_array(x1: float, y1: float, x2: float, y2: float,
     if cached is not None:
         _SEG_CAPSULE_CACHE.move_to_end(key)
         return cached
-    _xs, _ys, gxg, gyg, mask = _capsule_mask(x1, y1, x2, y2, margin, grid_step)
-    out = np.empty((int(mask.sum()), 2), dtype=np.int32)
-    out[:, 0] = gxg[mask]
-    out[:, 1] = gyg[mask]
+    out = _kernels().capsule_cells(x1, y1, x2, y2, margin, grid_step, GRID_TIE_EPS)
     out.setflags(write=False)
     _SEG_CAPSULE_CACHE[key] = out
     _SEG_CAPSULE_ROWS += len(out)
@@ -621,6 +631,94 @@ def segment_blocked_cells_array(x1: float, y1: float, x2: float, y2: float,
         _, old_arr = _SEG_CAPSULE_CACHE.popitem(last=False)
         _SEG_CAPSULE_ROWS -= len(old_arr)
     return out
+
+
+_NO_CELLS = np.empty((0, 2), dtype=np.int32)
+
+
+def axis_gap_cells(points, margin: float, grid_step: float, is_open) -> "np.ndarray":
+    """(N, 2) int32: the cells at BOTH ends of every axis step between two
+    neighbouring cell centres that passes nearer one of `points` than
+    `margin`, where `is_open(gx, gy)` (int arrays -> bool array: the centre
+    stands outside the stamp) holds for both ends.
+
+    A stamp that closes the cells whose CENTRE is nearer its copper than the
+    reach (the capsule below, a via stamped at its exact reach, a plan's
+    paint) is exact at the centres and nowhere between them. Where the
+    reach's outline is ROUND -- round a via, a track's end, a pad's corner --
+    and its centre stands off the grid, the outline's chord along a grid line
+    can fall between two centres: both cells read open, and the step between
+    them passes inside the reach by up to the chord's sagitta (grid^2 / 8r:
+    3 um for a via's 0.375 mm reach on a 0.1 mm grid). A search that takes an
+    axis step between two open cells lays that copper, and KiCad grades it.
+    These cells close such a step. A point ON the grid has no such chord (its
+    foot on every grid line is a cell centre, closed by the stamp itself), so
+    on-grid copper gets none.
+
+    `points` are the centres of the outline's round parts, which are the only
+    parts that can make such a step: along a straight part the distance
+    changes linearly over a step, so its nearest approach is one of its ends
+    -- given a reach of more than half a cell, as every routing reach is. A
+    step at exactly `margin` is legal, as a centre at exactly the reach is
+    open (GRID_TIE_EPS)."""
+    m_eff = margin - GRID_TIE_EPS
+    if m_eff <= 0.0 or not len(points):
+        return _NO_CELLS
+    m2 = m_eff * m_eff
+    inv = 1.0 / grid_step
+    a, b = [], []
+    for ex, ey in points:
+        fx, fy = ex * inv, ey * inv
+        if abs(fy - round(fy)) > 1e-9:
+            # steps along a column: each crosses the point's row at (i*h, ey)
+            j0 = math.floor(fy)
+            for i in range(math.floor((ex - m_eff) * inv), math.ceil((ex + m_eff) * inv) + 1):
+                d = i * grid_step - ex
+                if d * d < m2:
+                    a.append((i, j0))
+                    b.append((i, j0 + 1))
+        if abs(fx - round(fx)) > 1e-9:
+            # steps along a row: each crosses the point's column at (ex, j*h)
+            i0 = math.floor(fx)
+            for j in range(math.floor((ey - m_eff) * inv), math.ceil((ey + m_eff) * inv) + 1):
+                d = j * grid_step - ey
+                if d * d < m2:
+                    a.append((i0, j))
+                    b.append((i0 + 1, j))
+    if not a:
+        return _NO_CELLS
+    A = np.asarray(a, dtype=np.int32)
+    B = np.asarray(b, dtype=np.int32)
+    keep = np.asarray(is_open(A[:, 0], A[:, 1]), dtype=bool) & \
+        np.asarray(is_open(B[:, 0], B[:, 1]), dtype=bool)
+    if not keep.any():
+        return _NO_CELLS
+    return np.unique(np.vstack([A[keep], B[keep]]), axis=0).astype(np.int32)
+
+
+def capsule_axis_gap_cells(x1: float, y1: float, x2: float, y2: float,
+                           margin: float, grid_step: float) -> "np.ndarray":
+    """axis_gap_cells for the capsule segment_blocked_cells_array stamps
+    (a via's disc when the two ends coincide): its round parts are its two
+    end caps, and a step's ends count as open by the capsule's own predicate
+    (_capsule_mask's, term for term), so a cell it closes is never added."""
+    pts = [(x1, y1)] if (x1 == x2 and y1 == y2) else [(x1, y1), (x2, y2)]
+    m_eff = margin - GRID_TIE_EPS
+    dx, dy = x2 - x1, y2 - y1
+    l2 = dx * dx + dy * dy
+
+    def is_open(gx, gy):
+        cx = gx.astype(np.float64) * grid_step
+        cy = gy.astype(np.float64) * grid_step
+        if l2 <= 0.0:
+            t = np.zeros_like(cx)
+        else:
+            t = np.clip(((cx - x1) * dx + (cy - y1) * dy) / l2, 0.0, 1.0)
+        ddx = cx - (x1 + t * dx)
+        ddy = cy - (y1 + t * dy)
+        return (ddx * ddx + ddy * ddy) >= m_eff * m_eff
+    return axis_gap_cells(pts, margin, grid_step, is_open)
+
 
 def circle_offsets(block_range: int, effective_sq: float) -> "np.ndarray":
     """(K, 2) int32 offsets with ex^2 + ey^2 <= effective_sq, matching the

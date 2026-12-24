@@ -31,7 +31,7 @@ for _sib in ('py_placer', 'py_tools'):
 
 import routing_defaults as defaults
 from kicad_parser import mm_to_iu
-from keep_away import split_keep_away_specs
+from keep_away_specs import split_keep_away_specs
 
 # What a failed startup check can look like coming out of `import route`.
 # SystemExit is the historical form; StartupCheckError is what the checks raise
@@ -394,15 +394,19 @@ class RoutingDialog(wx.Dialog):
         self.fanout_tab = self._create_fanout_tab()
         self.notebook.AddPage(self.fanout_tab, "Fanout")
 
-        # Tab 6: Planes
+        # Tab 6: Bus -- the bus step (awx/route_bus.py), run as a child process
+        self.bus_tab = self._create_bus_tab()
+        self.notebook.AddPage(self.bus_tab, "Bus")
+
+        # Tab 7: Planes
         self.planes_tab = self._create_planes_tab()
         self.notebook.AddPage(self.planes_tab, "Planes")
 
-        # Tab 7: Log
+        # Tab 8: Log
         log_panel = self._create_log_tab()
         self.notebook.AddPage(log_panel, "Log")
 
-        # Tab 8: About
+        # Tab 9: About
         self.about_tab = self._create_about_tab()
         self.notebook.AddPage(self.about_tab, "About")
 
@@ -917,6 +921,15 @@ class RoutingDialog(wx.Dialog):
         board Constraint for the hole floor. Clearance falls back to the shared
         CLI default only when absent; other unavailable values use the control.
         Every result is pinned UP to the fab floor."""
+        return self._fab_floored(name, self._requested_geometry(name),
+                                 laser=laser)
+
+    def _requested_geometry(self, name):
+        """The value `_effective_geometry_floor` floors: what the run ASKS
+        for, before the fab floor pins it -- the CLI's argument after its
+        omitted value is filled from the board, and before
+        ``enforce_fab_floors``. The via pair needs it unfloored to know
+        whether the floor pinned it (`_effective_via_size`)."""
         if getattr(self, name + '_check').GetValue():
             val = getattr(self, name).GetValue()
             # #530 (decision 2): the Min Clearance override is the DEFAULT
@@ -940,7 +953,7 @@ class RoutingDialog(wx.Dialog):
             # An ABSENT class value uses the same constant as those CLIs; a
             # stale control from an earlier override must not supply a default.
             if name == 'clearance':
-                return self._fab_floored(name, self._board_clearance())
+                return self._board_clearance()
             # A declared 0 is UNSET for the other geometry controls. KiCad writes 0 into
             # these fields for "not configured". In particular, the CLI hole
             # resolver (resolve_cli_floor) substitutes its fixed default.
@@ -956,7 +969,7 @@ class RoutingDialog(wx.Dialog):
             if board_val is not None and board_val <= 0:
                 board_val = None
             val = board_val if board_val is not None else getattr(self, name).GetValue()
-        return self._fab_floored(name, val, laser=laser)
+        return val
 
     def _board_clearance(self):
         """The clearance a run naming none starts from, as the routing CLIs
@@ -980,26 +993,69 @@ class RoutingDialog(wx.Dialog):
         return self.same_net_pad_clearance.GetValue()
 
     def _effective_via_size(self, laser=False):
-        """Pinned up so the via keeps the fab floor's annular ring around the
-        effective drill (#1433) -- parity with the CLI's enforce_fab_floors,
-        through the same fab_tiers.via_size_for_annular_ring. Like the CLI,
-        which pins only when --via-size AND --via-drill are both given, this
-        pins only when both override checkboxes are checked; a board-derived
-        value is the board's own and is left as it is. ``laser`` (the route
-        tab's via span is a laser-drilled micro via's, `_via_span_laser`):
-        neither the floor nor the ring pins it, as route.py's main passes
-        enforce_fab_floors no via for one (#1842)."""
-        val = self._effective_geometry_floor('via_size', laser=laser)
-        if laser or not (self.via_size_check.GetValue()
-                         and self.via_drill_check.GetValue()):
-            return val
-        from fab_tiers import via_size_for_annular_ring, parse_fab_overrides
+        """The via size to route with: the asked pair (the override controls,
+        else the board's Default net class, `_requested_geometry`) through
+        ``fab_tiers.resolve_via_pair``, the rule the CLIs' enforce_fab_floors
+        calls -- each value pinned at the physical fab floor, the size grown
+        to keep the floor's annular ring (#1433), and, once a value is
+        pinned, the board's declared ring too (#2113, `_board_via_ring`),
+        capped at the pair's own ring when both override boxes are checked
+        (an explicit pair, as both flags are on the CLI).
+        A board-derived pair or a single override goes through it as the CLI's
+        does: an omitted --via-size / --via-drill is filled from the class
+        before the floor is enforced. ``laser`` (the route tab's via span is
+        a laser-drilled micro via's, `_via_span_laser`): neither the floor
+        nor the ring pins it, as route.py's main passes enforce_fab_floors no
+        via for one (#1842)."""
+        if laser:
+            return self._effective_geometry_floor('via_size', laser=True)
+        from fab_tiers import resolve_via_pair, parse_fab_overrides, via_ring_pin_warning
         ncu = len(self.pcb_data.board_info.copper_layers) or 2
         tier = self.fab_tier.GetString(self.fab_tier.GetSelection())
         path = self.fab_overrides_path.GetValue().strip()
         ovr = parse_fab_overrides(path) if path and os.path.isfile(path) else {}
-        return via_size_for_annular_ring(val, self._effective_via_drill(),
-                                         ncu, tier, ovr)
+        asked_size = self._requested_geometry('via_size')
+        asked_drill = self._requested_geometry('via_drill')
+        board_ring = self._board_via_ring()
+        pair = resolve_via_pair(
+            asked_size, asked_drill, ncu, tier, ovr,
+            board_ring=board_ring,
+            thickness=self._board_thickness(),
+            # the CLI's explicit pair: both --via-size and --via-drill
+            explicit=(self.via_size_check.GetValue()
+                      and self.via_drill_check.GetValue()))
+        # Say a grown via in the run's log, as the CLIs' enforce_fab_floors
+        # does, once per pair drawn.
+        line = (via_ring_pin_warning(self._fab_floored('via_size', asked_size),
+                                     pair.drill, pair, board_ring)
+                if asked_size is not None and asked_drill is not None else None)
+        if line and (asked_size, asked_drill, pair.size) != getattr(self, '_via_pin_said', None):
+            self._via_pin_said = (asked_size, asked_drill, pair.size)
+            note_for_the_log(line)
+        return pair.size
+
+    def _board_via_ring(self):
+        """The board ring the CLIs' enforce_fab_floors holds a pinned via to:
+        the ``annular`` of the floors set_policy_from_args installs -- the
+        ring the project DECLARES, or, only under ``board`` with the
+        writeback off, what KiCad grades the unchanged project at
+        (board_policy_floors). `_board_floor_dict` reads the graded ring
+        whenever the writeback is off, for the descents and the Board Setup
+        disclosure (#1579, #1775), so under any other policy a ring nothing
+        declared is left out here."""
+        ring = self._board_floor_dict().get('annular')
+        fix = getattr(self, 'fix_drc_check', None)
+        if ring is None or self._escalation_policy() == 'board' \
+                or fix is None or fix.GetValue():
+            return ring
+        try:
+            import pcbnew
+            from fix_kicad_drc_settings import live_declared_rules
+            declared = live_declared_rules(pcbnew.GetBoard(),
+                                           ('min_via_annular_width',)) or {}
+        except Exception:                                       # noqa: BLE001
+            return ring
+        return ring if 'min_via_annular_width' in declared else None
 
     def _effective_via_drill(self, laser=False):
         return self._effective_geometry_floor('via_drill', laser=laser)
@@ -1222,6 +1278,17 @@ class RoutingDialog(wx.Dialog):
                     "one side route against each other at the normal clearance. The "
                     "log reports per net the length left inside a band. Empty = off.")
                 grid.Add(self.keep_away, 0, wx.EXPAND)
+                # route.py --net-priority, named after the engine param.
+                grid.Add(wx.StaticText(parent, label="Net Priority:"), 0,
+                         wx.ALIGN_CENTER_VERTICAL)
+                self.net_priority = wx.TextCtrl(parent)
+                self.net_priority.SetToolTip(
+                    "Per-net routing priority, NET_GLOB:N specs separated by "
+                    "spaces, e.g. 'CLK*:10 USB_*:5' (default 0; a net several "
+                    "globs match takes the highest). A higher N routes earlier "
+                    "and is ripped later; rip-up stays on for every net. "
+                    "Empty = off. (--net-priority)")
+                grid.Add(self.net_priority, 0, wx.EXPAND)
                 # route.py / route_diff.py / route_planes.py --net-clearances
                 # FILE, named after the plan param: an explicit per-net
                 # clearance map that replaces the one the Route, Differential
@@ -1456,7 +1523,7 @@ class RoutingDialog(wx.Dialog):
         # Move copper text
         self.move_text_check = wx.CheckBox(options_scroll, label="Move copper text to silkscreen")
         self.move_text_check.SetValue(True)
-        self.move_text_check.SetToolTip("Move gr_text from copper layers to silkscreen to prevent routing interference")
+        self.move_text_check.SetToolTip("Move board text off copper layers (F.Cu/B.Cu to silkscreen, inner layers to Cmts.User) to prevent routing interference")
         options_inner.Add(self.move_text_check, 0, wx.ALL, 3)
 
         # Add teardrops
@@ -1651,6 +1718,33 @@ class RoutingDialog(wx.Dialog):
             "only this run's new copper is cleaned")
         options_inner.Add(self.keep_input_copper, 0, wx.ALL, 3)
 
+        # --defer-audits (deferred_audits.py): named after the engine param,
+        # so a plan step sets it by name. Not saved with the dialog's
+        # settings: it belongs to one step of a chain, and a reopened dialog
+        # that still deferred would leave the audits owed.
+        self.defer_audits = wx.CheckBox(options_scroll, label="Defer audits to a later route step")
+        self.defer_audits.SetToolTip(
+            "For a route step that is NOT the last one: skip the end-of-run passes "
+            "that only report (the final re-grade, the pour-cut, pad-contact and "
+            "keep-out audits, the tap-via census). The next route run with this "
+            "box clear runs them once, over the whole board. Copper-changing "
+            "passes and the improvement gate still run. Leave it clear for the "
+            "last route step")
+        options_inner.Add(self.defer_audits, 0, wx.ALL, 3)
+
+        # --class-track-widths: named after the engine param, so a plan step
+        # sets it by name.
+        self.class_track_widths = wx.CheckBox(
+            options_scroll, label="Net-class widths with a set track width")
+        self.class_track_widths.SetToolTip(
+            "With the Track Width override checked: every net of a non-Default "
+            "net class still routes at its OWN class width (the override then "
+            "sizes the Default class only), as when the override is unchecked; "
+            "a power net with a class width of its own routes at the wider of "
+            "it and its power width. Kept through rip-up and reroute. "
+            "(--class-track-widths)")
+        options_inner.Add(self.class_track_widths, 0, wx.ALL, 3)
+
         # #536 octolinear smoothing, ON by default (the brief OFF default was
         # refuted by a 147-board A/B: ON 129 incomplete nets vs OFF 149). Named
         # `smoothing` to match the engine param, so the plan executor sets it by name.
@@ -1816,25 +1910,6 @@ class RoutingDialog(wx.Dialog):
         self.bus_detection_radius.SetToolTip("Max endpoint distance to form bus group (mm)")
         bus_detect_sizer.Add(self.bus_detection_radius, 1, wx.EXPAND)
         options_inner.Add(bus_detect_sizer, 0, wx.EXPAND | wx.ALL, 3)
-
-        bus_attract_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        bus_attract_sizer.Add(wx.StaticText(options_scroll, label="Attraction radius:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
-        r = defaults.PARAM_RANGES['bus_attraction_radius']
-        self.bus_attraction_radius = wx.SpinCtrlDouble(options_scroll, min=r['min'], max=r['max'],
-                                                        initial=defaults.BUS_ATTRACTION_RADIUS, inc=r['inc'])
-        self.bus_attraction_radius.SetDigits(r['digits'])
-        self.bus_attraction_radius.SetToolTip("Reach of the bus attraction around the group's planned corridor (else an already-routed neighbour's track), mm; the pull falls off to 0 here")
-        bus_attract_sizer.Add(self.bus_attraction_radius, 1, wx.EXPAND)
-        options_inner.Add(bus_attract_sizer, 0, wx.EXPAND | wx.ALL, 3)
-
-        bus_bonus_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        bus_bonus_sizer.Add(wx.StaticText(options_scroll, label="Attraction bonus:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
-        r = defaults.PARAM_RANGES['bus_attraction_bonus']
-        self.bus_attraction_bonus = wx.SpinCtrl(options_scroll, min=r['min'], max=r['max'],
-                                                 initial=defaults.BUS_ATTRACTION_BONUS)
-        self.bus_attraction_bonus.SetToolTip("Strength of the bus attraction: a step near the planned corridor (else the routed neighbour) and moving along it costs up to bonus/50 percent less, capped at 90% (4500 and above is full strength)")
-        bus_bonus_sizer.Add(self.bus_attraction_bonus, 1, wx.EXPAND)
-        options_inner.Add(bus_bonus_sizer, 0, wx.EXPAND | wx.ALL, 3)
 
         bus_min_sizer = wx.BoxSizer(wx.HORIZONTAL)
         bus_min_sizer.Add(wx.StaticText(options_scroll, label="Min nets:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
@@ -2043,6 +2118,9 @@ class RoutingDialog(wx.Dialog):
             # weights fill cheaper layers first. Empty/invalid -> [].
             layer_costs = self._selected_layer_costs()
             return {
+                # #2104: the one "Move copper text to silkscreen" box decides
+                # for the fanout apply too (the fanout writers always move it).
+                'move_copper_text': self.move_text_check.GetValue(),
                 'track_width': self._effective_track_width(),
                 # #861: where that width came from, so the fanout log can say
                 # "0.2 mm from the board's Default net class" instead of
@@ -2076,6 +2154,11 @@ class RoutingDialog(wx.Dialog):
                 # #1262: what KiCad grades a Default net at when the DRC
                 # settings writeback is off (fix_drc_settings False).
                 'default_class_clearance': self._default_class_clearance(),
+                # #2106: the drill hole-to-hole floor of every via the
+                # escape places, resolved exactly as the Route tab's
+                # (bga_fanout.py / qfn_fanout.py --hole-to-hole-clearance);
+                # the floor used is written back when the step places a via.
+                'hole_to_hole_clearance': self._effective_hole_to_hole_clearance(),
                 # Edge.Cuts keep-out for QFN escape stubs/vias (issue #288);
                 # 0 = fall back to the copper clearance inside generate_qfn_fanout.
                 'board_edge_clearance': self._effective_board_edge_clearance(),
@@ -2147,7 +2230,62 @@ class RoutingDialog(wx.Dialog):
             on_fanout_complete=self._on_tab_operation_complete,
             get_connectivity_check=self._get_connectivity_check_fn,
             sync_pcb_data_callback=self._sync_pcb_data_from_board,
-            append_log=self._append_log
+            append_log=self._append_log,
+            get_lattice_sizes=self._lattice_sizes,
+            # The QFN lattice (an awx tool, like the bus step) runs under the
+            # Bus tab's Python when it is set, else KiCad's own.
+            get_awx_python=lambda: (self.bus_tab.options.bus_python.GetValue()
+                                    if getattr(self, 'bus_tab', None) is not None else ''),
+        )
+
+    def _lattice_sizes(self):
+        """The QFN lattice option's sizes (awx/qfn_lattice.py's flags), from
+        the shared panel's override boxes as the Bus tab takes its own: each
+        ticked one, the rest omitted -- the CLI then reads the board's Default
+        net class. The lattice takes one clearance, the Default class's: Min
+        Clearance is --clearance, capped at the board's Default class when
+        the Clearance ceiling box is ticked, as that box caps the class."""
+        sizes = {}
+        if self.clearance_check.GetValue():
+            v = self.clearance.GetValue()
+            sizes['clearance'] = min(v, self._board_clearance()) if self._ceiling_on() else v
+        for name in ('track_width', 'via_size', 'via_drill'):
+            if getattr(self, name + '_check').GetValue():
+                sizes[name] = getattr(self, name).GetValue()
+        return sizes
+
+    def _bus_sizes(self):
+        """The bus step's sizes, as route_bus.py's flags: each one the shared
+        panel's override box gives (ticked), the rest omitted -- the step then
+        resolves them as route.py does, the board's Default class (the CLI's
+        omitted flag). Min Clearance is `--clearance-ceiling` with the
+        Clearance ceiling box ticked, else `--clearance` (#530), as a plan's
+        clearance_ceiling / clearance params set them."""
+        sizes = {}
+        if self.clearance_check.GetValue():
+            sizes['clearance_ceiling' if self._ceiling_on() else 'clearance'] = \
+                self.clearance.GetValue()
+        for name in ('track_width', 'via_size', 'via_drill', 'hole_to_hole_clearance'):
+            if getattr(self, name + '_check').GetValue():
+                sizes[name] = getattr(self, name).GetValue()
+        if self.edge_clearance_check.GetValue():
+            sizes['board_edge_clearance'] = self.board_edge_clearance.GetValue()
+        return sizes
+
+    def _create_bus_tab(self):
+        """Create the Bus tab: the bus step, awx/route_bus.py, as a child
+        process on a snapshot of the board (bus_gui)."""
+        from .bus_gui import BusTab
+        return BusTab(
+            self.notebook,
+            self.pcb_data,
+            self.board_filename,
+            get_sizes=self._bus_sizes,
+            on_complete=self._on_tab_operation_complete,
+            append_log=self._append_log,
+            sync_pcb_data_callback=self._sync_pcb_data_from_board,
+            get_fix_drc=lambda: self.fix_drc_check.GetValue(),
+            get_escalation=lambda: self.escalation.GetStringSelection(),
         )
 
     def _create_planes_tab(self):
@@ -2222,6 +2360,10 @@ class RoutingDialog(wx.Dialog):
                 # for the create path, but nothing ever supplied it, so the
                 # checkbox was dead here. Both plane modes get it now.
                 'add_teardrops': self.add_teardrops_check.GetValue(),
+                # #2104: the one "Move copper text to silkscreen" box decides
+                # for the Planes tab's apply too (route_planes' writer always
+                # moves board text off copper, as route.py's does).
+                'move_copper_text': self.move_text_check.GetValue(),
                 # #424: route_planes.py passes --ripup-blocker-select to
                 # create_plane; the shared Basic-tab dropdown must reach the plane
                 # engine too or a non-default blocker strategy applies to signal
@@ -2492,6 +2634,11 @@ class RoutingDialog(wx.Dialog):
 
         # (Planes tab needs no cross-validation since #562: its repair
         # panel is gone -- the route step's finalize owns repair widths.)
+
+        # The Bus tab lists the buses the first time it is shown.
+        if (getattr(self, 'bus_tab', None) is not None and sel >= 0
+                and self.notebook.GetPage(sel) is self.bus_tab):
+            self.bus_tab.on_shown()
 
     def _on_update_schematic_changed(self, event):
         """Handle update schematic checkbox change."""
@@ -2897,6 +3044,8 @@ class RoutingDialog(wx.Dialog):
                 _po.plane_max_iterations.SetValue(defaults.MAX_ITERATIONS)
             if hasattr(_po, 'voronoi_seed_interval'):
                 _po.voronoi_seed_interval.SetValue(defaults.VORONOI_SEED_INTERVAL)
+            if hasattr(_po, 'thermal_pad_min'):           # --thermal-pad-min (#1975)
+                _po.thermal_pad_min.SetValue(defaults.THERMAL_PAD_MIN_MM)
             # --skip-existing-zones is a store_true switch: off, so a step
             # without it REPLACES a net's existing pour, as route_planes does.
             if hasattr(_po, 'skip_existing_zones'):
@@ -2917,6 +3066,22 @@ class RoutingDialog(wx.Dialog):
             pass
         try:
             self.autoroute_tab.reset_to_defaults()
+        except Exception:
+            pass
+        try:
+            # The Bus tab's run options (its BusOptionsPanel), each to
+            # route_bus.py's own default, so a plan step that omits one runs
+            # the CLI's: rounds, feedback_rounds, k, inproc, pack,
+            # round_edits, fanout_track_width_check (unticked: the lanes'
+            # track).
+            _bo = self.bus_tab.options
+            for _name, _val in (('rounds', defaults.BUS_ROUNDS),
+                                ('feedback_rounds', defaults.BUS_FEEDBACK_ROUNDS),
+                                ('k', 0), ('inproc', False), ('pack', False),
+                                ('round_edits', ''),
+                                ('fanout_track_width_check', False)):
+                getattr(_bo, _name).SetValue(_val)
+            _bo.fanout_track_width.Enable(False)
         except Exception:
             pass
         try:
@@ -3000,6 +3165,21 @@ class RoutingDialog(wx.Dialog):
                             pass
                 if getattr(_qo, 'qfn_clearance', None) is not None:
                     _qo.qfn_clearance.Enable(False)
+                # The QFN lattice option (experimental): off, no partners,
+                # its own escalation default (item 0, 'off'), no cap room --
+                # qfn_lattice.py's omitted flags.
+                for _n, _v in (('qfn_lattice', False), ('lattice_partners', ''),
+                               ('lattice_cap_room', False)):
+                    _ctl = getattr(_qo, _n, None)
+                    if _ctl is not None:
+                        try:
+                            _ctl.SetValue(_v)
+                        except Exception:
+                            pass
+                if getattr(_qo, 'lattice_escalation', None) is not None:
+                    _qo.lattice_escalation.SetSelection(0)
+                if hasattr(_qo, 'sync_lattice_enables'):
+                    _qo.sync_lattice_enables()
         except Exception:
             pass
         try:
@@ -3086,6 +3266,7 @@ class RoutingDialog(wx.Dialog):
         self.track_proximity_distance.SetValue(defaults.TRACK_PROXIMITY_DISTANCE)
         self.track_proximity_cost.SetValue(defaults.TRACK_PROXIMITY_COST)
         self.keep_away.SetValue("")
+        self.net_priority.SetValue("")
         # Empty = route.py with no --net-clearances: the net classes' map.
         self.net_clearances_path.SetValue("")
         self.keep_away_free.SetValue(defaults.KEEP_AWAY_FREE)
@@ -3114,12 +3295,12 @@ class RoutingDialog(wx.Dialog):
         self.mps_reverse_rounds.SetValue(False)
         self.mps_layer_swap.SetValue(False)
         self.keep_input_copper.SetValue(False)
+        self.defer_audits.SetValue(False)
+        self.class_track_widths.SetValue(False)
         self.smoothing.SetValue(True)
         self.mps_segment_intersection.SetValue(False)
         self.bus_enabled.SetValue(False)
         self.bus_detection_radius.SetValue(defaults.BUS_DETECTION_RADIUS)
-        self.bus_attraction_radius.SetValue(defaults.BUS_ATTRACTION_RADIUS)
-        self.bus_attraction_bonus.SetValue(defaults.BUS_ATTRACTION_BONUS)
         self.bus_min_nets.SetValue(defaults.BUS_MIN_NETS)
         self.no_crossing_layer_check.SetValue(False)
         self.can_swap_to_top.SetValue(False)  # match creation default + CLI/engine (off)
@@ -3399,6 +3580,13 @@ class RoutingDialog(wx.Dialog):
             wx.MessageBox(str(e), "Invalid Keep-away Rule",
                           wx.OK | wx.ICON_WARNING)
             return None, None
+        try:
+            from net_ordering import parse_net_priorities
+            parse_net_priorities(self.net_priority.GetValue())
+        except ValueError as e:
+            wx.MessageBox(str(e), "Invalid Net Priority",
+                          wx.OK | wx.ICON_WARNING)
+            return None, None
 
         # A Net Clearances File route.py would fail to read is refused before
         # routing starts, not routed at the net classes instead.
@@ -3487,6 +3675,7 @@ class RoutingDialog(wx.Dialog):
             'track_proximity_distance': self.track_proximity_distance.GetValue(),
             'track_proximity_cost': self.track_proximity_cost.GetValue(),
             'keep_away': self.keep_away.GetValue().strip(),
+            'net_priority': self.net_priority.GetValue().strip(),
             'keep_away_free': self.keep_away_free.GetValue(),
             'keep_away_cost': self.keep_away_cost.GetValue(),
             'bga_proximity_radius': self.bga_proximity_radius.GetValue(),
@@ -3529,14 +3718,14 @@ class RoutingDialog(wx.Dialog):
             'mps_reverse_rounds': self.mps_reverse_rounds.GetValue(),
             'mps_layer_swap': self.mps_layer_swap.GetValue(),
             'keep_input_copper': self.keep_input_copper.GetValue(),
+            'defer_audits': self.defer_audits.GetValue(),
+            'class_track_widths': self.class_track_widths.GetValue(),
             'smoothing': self.smoothing.GetValue(),
             'force_reroute': self.force_reroute.GetValue(),
             'mps_segment_intersection': self.mps_segment_intersection.GetValue(),
             # Bus routing options
             'bus_enabled': self.bus_enabled.GetValue(),
             'bus_detection_radius': self.bus_detection_radius.GetValue(),
-            'bus_attraction_radius': self.bus_attraction_radius.GetValue(),
-            'bus_attraction_bonus': self.bus_attraction_bonus.GetValue(),
             'bus_min_nets': self.bus_min_nets.GetValue(),
             # Crossing/swap options
             'no_crossing_layer_check': self.no_crossing_layer_check.GetValue(),
@@ -3651,26 +3840,32 @@ class RoutingDialog(wx.Dialog):
         # Suggested net -> layer mappings to offer.
         suggestions = [('GND', 'B.Cu'), ('VCC', 'F.Cu')]
 
-        def normalize(name):
-            return name.lstrip('/').upper() if name else ''
+        # The selected net each suggestion names, as it appears in the PCB: the
+        # net of that name, else the root sheet's (net_queries.named_net: 'GND'
+        # is GND, and never also a sheet's separate /Expansion/GND), else the one
+        # selected net that spells it in another case.
+        from net_queries import named_net
 
-        # Map normalized -> actual selected name (so we add the assignment using
-        # the exact net name as it appears in the PCB).
-        selected_by_norm = {normalize(n): n for n in selected_nets}
+        def selected_net(want):
+            one = named_net(want, set(selected_nets))
+            if one is not None:
+                return one
+            alike = [n for n in selected_nets if n and n.lstrip('/').upper() == want.upper()]
+            return alike[0] if len(alike) == 1 else None
 
         # Existing zones in the loaded PCB - skip suggesting these.
         existing_zone_keys = set()
         from kicad_parser import pour_zones
         # POURS only: a teardrop (#1164) is not "this net already pours here".
         for z in pour_zones(getattr(self.pcb_data, 'zones', None)):
-            existing_zone_keys.add((normalize(z.net_name), z.layer))
+            existing_zone_keys.add((z.net_name, z.layer))
 
         to_offer = []  # list of (actual_net_name, layer)
-        for net_norm, layer in suggestions:
-            if net_norm not in selected_by_norm:
+        for want, layer in suggestions:
+            actual = selected_net(want)
+            if actual is None:
                 continue
-            actual = selected_by_norm[net_norm]
-            if (net_norm, layer) in existing_zone_keys:
+            if (actual, layer) in existing_zone_keys:
                 continue
             if (actual, layer) in self._plane_prompt_dismissed:
                 continue
@@ -3758,6 +3953,9 @@ class RoutingDialog(wx.Dialog):
         # executor start the NEXT step before this one's tracks landed
         # (Andy's 'tracks don't all appear, rerun fixes it').
         self._apply_pending = True
+        # (no App Nap while it runs: app_nap; ended in _poll_routing)
+        from . import app_nap
+        app_nap.hold(self, 'KiCad Routing Tools: routing')
         self._routing_thread = threading.Thread(
             target=self._run_routing,
             args=(config,),
@@ -4060,6 +4258,7 @@ class RoutingDialog(wx.Dialog):
                     track_proximity_distance=config['track_proximity_distance'],
                     track_proximity_cost=config['track_proximity_cost'],
                     keep_away=split_keep_away_specs(config.get('keep_away')) or None,
+                    net_priority=config.get('net_priority') or None,
                     keep_away_free=config.get('keep_away_free', defaults.KEEP_AWAY_FREE),
                     keep_away_cost=config.get('keep_away_cost', defaults.KEEP_AWAY_COST),
                     bga_proximity_radius=config.get('bga_proximity_radius', 7.0),
@@ -4080,12 +4279,12 @@ class RoutingDialog(wx.Dialog):
                     mps_reverse_rounds=config.get('mps_reverse_rounds', False),
                     mps_layer_swap=config.get('mps_layer_swap', False),
                     keep_input_copper=config.get('keep_input_copper', False),
+                    defer_audits=config.get('defer_audits', False),
+                    class_track_widths=config.get('class_track_widths', False),
                     smoothing=config.get('smoothing', True),
                     mps_segment_intersection=config.get('mps_segment_intersection', False),
                     bus_enabled=config.get('bus_enabled', False),
                     bus_detection_radius=config.get('bus_detection_radius', 5.0),
-                    bus_attraction_radius=config.get('bus_attraction_radius', 5.0),
-                    bus_attraction_bonus=config.get('bus_attraction_bonus', 5000),
                     bus_min_nets=config.get('bus_min_nets', 2),
                     guide_corridor_enabled=config.get('guide_corridor_enabled', False),
                     guide_corridor_layer=config.get('guide_corridor_layer', 'User.1'),
@@ -4182,8 +4381,14 @@ class RoutingDialog(wx.Dialog):
         """Poll for routing thread completion AND results application."""
         if (self._routing_thread and self._routing_thread.is_alive()) \
                 or getattr(self, '_apply_pending', False):
+            if self._routing_thread and self._routing_thread.is_alive() \
+                    and not self._cancel_requested:
+                from .gui_utils import tick_stage_clock
+                tick_stage_clock(self, self.status_text)
             wx.CallLater(100, self._poll_routing)
         else:
+            from . import app_nap
+            app_nap.release(self)
             self.route_btn.Enable()
             self.cancel_btn.SetLabel("Close")
 
@@ -4193,10 +4398,11 @@ class RoutingDialog(wx.Dialog):
             # Range first, then a clamped value (#1751): wx asserts on a
             # position past the range, and this bar's range is the net count
             # after a cache pass.
+            from .gui_utils import progress_view
+            pct, text = progress_view(current, total, step_name)
             self.progress_bar.SetRange(100)
-            self.progress_bar.SetValue(
-                max(0, min(100, int(100 * current / total))))
-            self.status_text.SetLabel(f"{step_name} ({current}/{total})")
+            self.progress_bar.SetValue(pct)
+            self.status_text.SetLabel(text)
         else:
             # Setup phase - no count, just show the step name
             self.progress_bar.Pulse()  # Indeterminate progress
@@ -4541,7 +4747,7 @@ class RoutingDialog(wx.Dialog):
         # persists it (mark the board modified).
         if successful > 0 and config.get('fix_drc_settings', True):
             try:
-                from fix_kicad_drc_settings import (compute_targets, severity_plan,
+                from fix_kicad_drc_settings import (compute_targets, live_min_clearance, severity_plan,
                                                     apply_targets_to_board, fab_edge_floor)
                 # Grade at the smallest clearance any step actually routed at
                 # (e.g. fine-pitch single-ended taps below nominal), like the CLI.
@@ -4565,7 +4771,9 @@ class RoutingDialog(wx.Dialog):
                     via_drill=config.get('via_drill'),
                     fab_edge=fab_edge_floor(),
                     # #530: caps min_clearance at the smallest pad override
-                    minima=board_minima_from_live(board))
+                    minima=board_minima_from_live(board),
+                    # #2244: overrides floor at the live rule, as KiCad's
+                    override_floor=live_min_clearance(board))
                 # #856: severities only on explicit request; {} = untouched.
                 _sev = severity_plan() if config.get('relax_drc_severities') else {}
                 drc_changes = apply_targets_to_board(
@@ -4613,6 +4821,11 @@ class RoutingDialog(wx.Dialog):
             from improvement_gate import consume_lap_history
             from protected_nets import persist_lap_history
             persist_lap_history(_pro, consume_lap_history(), board=board)
+            # --defer-audits: what this step left to a later route step, or
+            # the cleared record of a step that ran what earlier ones left.
+            from deferred_audits import consume as _consume_deferred
+            from protected_nets import persist_deferred_audits
+            persist_deferred_audits(_pro, _consume_deferred(), board=board)
         except Exception:
             pass
 
@@ -4749,21 +4962,11 @@ class RoutingDialog(wx.Dialog):
         board.Add(pcb_via)
 
     def _move_copper_text_to_silkscreen(self, board):
-        """Move gr_text items from copper layers to silkscreen."""
-        import pcbnew
-
-        count = 0
-        for drawing in board.GetDrawings():
-            if drawing.GetClass() == "PCB_TEXT":
-                layer = drawing.GetLayer()
-                # Check if on F.Cu or B.Cu
-                if layer == pcbnew.F_Cu:
-                    drawing.SetLayer(pcbnew.F_SilkS)
-                    count += 1
-                elif layer == pcbnew.B_Cu:
-                    drawing.SetLayer(pcbnew.B_SilkS)
-                    count += 1
-        return count
+        """Move board text off copper layers (the CLI writer's
+        move_copper_text_to_silkscreen, #2104): F.Cu/B.Cu text to the
+        matching silkscreen, inner-layer text to Cmts.User."""
+        from .gui_utils import move_copper_text_off_copper_board
+        return move_copper_text_off_copper_board(board)
 
     def _add_debug_lines(self, board, results_data):
         """Add debug visualization lines to User layers."""

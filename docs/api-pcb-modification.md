@@ -29,7 +29,10 @@ Appends a routed result's copper to `pcb_data.segments` / `pcb_data.vias`,
 `Segment`) and `'new_vias'` (list of `Via`). Mutates `pcb_data` in place and
 also replaces `result['new_segments']` with the cleaned list, so the same
 result dict can go straight to the writer. `trace_event='restore'` marks a
-re-commit of ripped copper, which must land exactly as it was.
+re-commit of ripped copper, which must land exactly as it was: steps 1 and 2
+below are skipped for it (#2093), since a partly routed input net has dead
+ends by design and a route this run committed was cleaned at its first
+commit.
 
 Cleanup (per net, on this result's new segments only):
 
@@ -191,6 +194,18 @@ whose end an anchor's copper still touches, #1870, where it was 3 track
 widths); and
 > `snap_stub_gaps` skips a target trace the stub's own segment already crosses,
 > instead of laying a connector back over the tail.
+
+> **A track end inside its net's own filled copper art is joined there.** A
+> board-level, net-tagged filled shape conducts across its interior (KiCad,
+> `check_net_connectivity`), so `_point_anchored` -- and through it
+> `prune_dead_end_segments` (`sweep_dead_ends`, `trim_net_stub_debris`, the
+> late dead-tail sweep), `trim_dangles_past_body_anchor` and check_weird's
+> `dangling-end` -- anchors an end that lies inside such a shape when the
+> track ENTERS it there (its other end outside): the end is neither swept nor
+> cut back to the outline. A track lying wholly inside a shape is not anchored
+> by it, as KiCad's `track_dangling` has it (one connected item credits one
+> end of a track). `own_fill_shapes(net_segs)` gives the shapes; a
+> footprint's own copper is no connectivity item and is left out.
 
 > **#1978 -- a loop whose two ends are one via is cut out.**
 > `excise_via_shorted_loops(results, pcb_data, scope_net_ids=None,

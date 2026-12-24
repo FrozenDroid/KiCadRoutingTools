@@ -31,12 +31,48 @@ def _escape_net_name(name: Optional[str]) -> Optional[str]:
     return name.replace('\\', '\\\\').replace('"', '\\"')
 
 
+_TEXT_LAYER_TOKEN_RE = re.compile(
+    r'\(layer\s+(")?([^"\s()]+)(?(1)")(\s+knockout)?\s*\)')
+
+
+def _text_layer_token(block: str):
+    """The item's OWN `(layer ...)` child of a `gr_text`/`gr_text_box`
+    block -- the one at depth 1, outside every string -- as a regex match
+    (groups: quote, layer name, knockout), else None. String-aware so a text
+    whose content spells `(layer "F.Cu")` is not taken for its layer."""
+    depth = 0
+    in_str = esc = False
+    for k, ch in enumerate(block):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch == '(':
+            depth += 1
+            if depth == 2:
+                m = _TEXT_LAYER_TOKEN_RE.match(block, k)
+                if m:
+                    return m
+        elif ch == ')':
+            depth -= 1
+    return None
+
+
 def move_copper_text_to_silkscreen(content: str) -> str:
     """
-    Move gr_text elements from copper layers to silkscreen layers.
+    Move board-level text (`gr_text`, `gr_text_box`) off copper layers.
 
-    Text on F.Cu is moved to F.SilkS, text on B.Cu is moved to B.SilkS.
-    This prevents text from interfering with routing while preserving it visually.
+    Text on F.Cu is moved to F.SilkS, text on B.Cu to B.SilkS, and text on
+    an inner copper layer to Cmts.User (#2104; the mapping is
+    `kicad_parser.copper_text_destination`, which the GUI mover shares).
+    Board text is not modelled as copper, so text left on copper is a short
+    the router never saw; moving it keeps it visible while taking it out of
+    copper. A knockout text keeps its `knockout` token on the new layer.
 
     Args:
         content: Raw PCB file content
@@ -44,7 +80,9 @@ def move_copper_text_to_silkscreen(content: str) -> str:
     Returns:
         Modified content with text layers changed
     """
+    from kicad_parser import copper_text_destination
     count = 0
+    inner = 0
 
     # Find all gr_text blocks by finding "(gr_text" and matching to closing paren
     i = 0
@@ -65,18 +103,25 @@ def move_copper_text_to_silkscreen(content: str) -> str:
         # Extract the gr_text block
         block = content[start:end]
 
-        # Check if it's on F.Cu or B.Cu
-        layer_match = re.search(r'\(layer\s+"(F\.Cu|B\.Cu)"\)', block)
-        if layer_match:
-            layer = layer_match.group(1)
-            new_layer = 'F.SilkS' if layer == 'F.Cu' else 'B.SilkS'
-            new_block = block.replace(f'(layer "{layer}")', f'(layer "{new_layer}")')
+        # The text's own layer token; only a copper layer has a destination.
+        layer_match = _text_layer_token(block)
+        new_layer = (copper_text_destination(layer_match.group(2))
+                     if layer_match else None)
+        if new_layer:
+            q = layer_match.group(1) or ''
+            new_block = (block[:layer_match.start()]
+                         + f'(layer {q}{new_layer}{q}'
+                         + (' knockout' if layer_match.group(3) else '') + ')'
+                         + block[layer_match.end():])
 
             # Add content before this block, then the modified block
             result_parts.append(content[last_end:start])
             result_parts.append(new_block)
             last_end = end
-            count += 1
+            if new_layer == 'Cmts.User':
+                inner += 1
+            else:
+                count += 1
 
         i = end
 
@@ -85,6 +130,9 @@ def move_copper_text_to_silkscreen(content: str) -> str:
 
     if count > 0:
         print(f"  Moved {count} text element(s) from copper layers to silkscreen")
+    if inner > 0:
+        print(f"  Moved {inner} text element(s) from inner copper layers "
+              f"to Cmts.User")
 
     return ''.join(result_parts)
 
@@ -143,10 +191,21 @@ def strip_zero_length_edge_cuts(content: str) -> str:
     removed = 0
     out = []
     i = 0
+    # (where the outline's layer is named: a line's block is read within 4000
+    # characters of its start, so one with no "Edge.Cuts" there holds none and
+    # is left as the walk below would leave it -- unwalked. A board's
+    # footprints may carry tens of thousands of lines on other layers)
+    from bisect import bisect_left
+    edge_at = [e.start() for e in re.finditer(r'"Edge\.Cuts"', content)]
+    if not edge_at:
+        return content
     for m in re.finditer(r'\((gr_line|fp_line)\b', content):
         if m.start() < i:
             continue
         s0 = m.start()
+        k_ = bisect_left(edge_at, s0)
+        if k_ == len(edge_at) or edge_at[k_] >= s0 + 4000:
+            continue
         depth = 0
         end = None
         for j in range(s0, min(s0 + 4000, len(content))):
@@ -207,6 +266,30 @@ def _in_any_span(pos: int, spans) -> bool:
     return False
 
 
+_BARE_PAREN = re.compile(r'[()]')
+
+
+def _bare_paren_end(content: str, start: int) -> int:
+    """Index past the `)` closing the `(` at `start`, counting EVERY paren
+    (quoted ones too), or `start` when it never closes.
+
+    Exactly the per-character depth walk `move_copper_graphics_to_silkscreen`
+    always used, jumping between parens with a C-level regex scan instead of
+    stepping each character in Python. Deliberately NOT `find_matching_paren`:
+    that one skips quoted parens, and changing which block a shape spans is a
+    behaviour change, not a speedup.
+    """
+    depth = 0
+    for m in _BARE_PAREN.finditer(content, start):
+        if m.group() == '(':
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                return m.end()
+    return start
+
+
 def move_copper_graphics_to_silkscreen(content: str) -> str:
     """Move graphic primitives (logos / artwork drawn as polys, lines, arcs, ...)
     from copper layers to silkscreen, mirroring move_copper_text_to_silkscreen:
@@ -235,6 +318,11 @@ def move_copper_graphics_to_silkscreen(content: str) -> str:
     """
     kept = 0
     count = 0
+    # Spans of `content` as it stands, or None when not yet taken for this
+    # text. Taken lazily -- only a net-less copper fp_* shape asks -- and
+    # dropped only when a pass actually rewrote the text; a pass that
+    # relocated nothing leaves every offset where it was.
+    _keep_spans = None
     for tag in _COPPER_GRAPHIC_TAGS:
         # RECOMPUTED per tag pass, not hoisted: this loop rewrites `content`
         # at the end of every iteration and each relocation grows the text by
@@ -244,7 +332,7 @@ def move_copper_graphics_to_silkscreen(content: str) -> str:
         # land-pattern copper was relocated anyway -- the exact deletion this
         # gate exists to stop, and silently, because the "Kept ..." line
         # drifts away with it.
-        _keep_spans = _functional_footprint_spans(content)
+        moved_before = count
         token = '(' + tag
         tlen = len(token)
         result_parts = []
@@ -259,16 +347,7 @@ def move_copper_graphics_to_silkscreen(content: str) -> str:
             if nxt and (nxt.isalnum() or nxt == '_'):
                 i = start + tlen
                 continue
-            depth = 0
-            end = start
-            for j in range(start, len(content)):
-                if content[j] == '(':
-                    depth += 1
-                elif content[j] == ')':
-                    depth -= 1
-                    if depth == 0:
-                        end = j + 1
-                        break
+            end = _bare_paren_end(content, start)
             block = content[start:end]
             layer_match = re.search(r'\(layer\s+"(F\.Cu|B\.Cu)"\)', block)
             # #337: a NET-TIED copper graphic is FUNCTIONAL copper (the router
@@ -287,6 +366,9 @@ def move_copper_graphics_to_silkscreen(content: str) -> str:
                 name_match = re.search(r'\(net\s+"((?:[^"\\]|\\.)*)"\)', block)
                 net_tied = bool(name_match and name_match.group(1) != '')
             if (layer_match and not net_tied and tag in _FP_MODELLED_TAGS
+                    and _keep_spans is None):
+                _keep_spans = _functional_footprint_spans(content)
+            if (layer_match and not net_tied and tag in _FP_MODELLED_TAGS
                     and _in_any_span(start, _keep_spans)):
                 # #908: this footprint has pads, so its copper is the part's
                 # own land pattern, not decoration. Leave it on copper -- the
@@ -304,6 +386,8 @@ def move_copper_graphics_to_silkscreen(content: str) -> str:
             i = end
         result_parts.append(content[last_end:])
         content = ''.join(result_parts)
+        if count != moved_before:
+            _keep_spans = None
 
     if count > 0:
         print(f"  Moved {count} copper graphic(s)/logo(s) to silkscreen")

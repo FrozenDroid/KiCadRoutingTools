@@ -11,7 +11,7 @@ Phase 3 connects remaining pads to the main route.
 from __future__ import annotations
 
 import env_knobs
-import progress_events as _pe  # KICAD_JSON_PROGRESS: the copper events
+import progress_events as _pev  # KICAD_JSON_PROGRESS: the copper events
 import os
 import time
 from dataclasses import dataclass
@@ -671,9 +671,9 @@ def run_phase3_tap_routing(
 
         net_index += 1
         net_name = pcb_data.nets[net_id].name if net_id in pcb_data.nets else f"Net {net_id}"
-        if _pe.ENABLED:
-            _pe.sync_all(pcb_data, 'multipoint_phase3')
-            _pe.net_start(net_name, net_index, len(_p3_pairs), global_tap_failed, len(phase3_ripped_nets), 'multipoint_phase3')
+        if _pev.ENABLED:
+            _pev.sync_all(pcb_data, 'multipoint_phase3')
+            _pev.net_start(net_name, net_index, len(_p3_pairs), global_tap_failed, len(phase3_ripped_nets), 'multipoint_phase3')
         if progress_callback:
             progress_callback(net_index, total_multipoint_nets, net_name)
 
@@ -1598,27 +1598,27 @@ def _retry_victim_main_with_ripup(
         # A bus-member victim re-routes with its corridor (no routed-paths
         # dict tracked at Phase-3 depth; the planned corridor is the stable
         # artifact and the usual hit).
-        from bus_detection import bus_attraction_context
-        _attr, _rev = bus_attraction_context(
+        from bus_detection import bus_lane_context
+        _attr, _rev = bus_lane_context(
             victim_id, getattr(state, 'bus_net_to_group', None),
             getattr(state, 'bus_corridors', None))
         if _attr is None:
             # #656: phase-3 victim reroutes keep their PLAN lane too --
             # churn on contested nets is where adherence erodes (#655).
-            from global_plan import plan_attraction_path
-            _attr = plan_attraction_path(config, victim_id, pcb_data)
+            from global_plan import plan_lane_path
+            _attr = plan_lane_path(config, victim_id, pcb_data)
             _rev = False
         if was_multipoint:
             multipoint_pads = get_multipoint_net_pads(pcb_data, victim_id, config)
             if multipoint_pads:
                 result = route_multipoint_main(pcb_data, victim_id, config, obstacles, multipoint_pads,
-                                               attraction_path=_attr, state=state)
+                                               lane_path=_attr, state=state)
             else:
                 result = route_net_with_obstacles(pcb_data, victim_id, config, obstacles,
-                                                  attraction_path=_attr, reverse_direction=_rev)
+                                                  lane_path=_attr, reverse_direction=_rev)
         else:
             result = route_net_with_obstacles(pcb_data, victim_id, config, obstacles,
-                                              attraction_path=_attr, reverse_direction=_rev)
+                                              lane_path=_attr, reverse_direction=_rev)
 
         if result and not result.get('failed') \
                 and (result.get('path') or result.get('phase1_exhausted')):
@@ -1711,18 +1711,18 @@ def _reroute_phase3_ripped_nets(
         was_multipoint = bool(multipoint_pads)
 
         # Ripped bus members reroute with their corridor here too
-        from bus_detection import bus_attraction_context
-        _attr, _rev = bus_attraction_context(
+        from bus_detection import bus_lane_context
+        _attr, _rev = bus_lane_context(
             ripped_net_id, getattr(state, 'bus_net_to_group', None),
             getattr(state, 'bus_corridors', None))
         if was_multipoint:
             # Use multipoint routing for multi-point nets
             result = route_multipoint_main(pcb_data, ripped_net_id, config, obstacles, multipoint_pads,
-                                           attraction_path=_attr, state=state)
+                                           lane_path=_attr, state=state)
         else:
             # Route the main path for simple nets
             result = route_net_with_obstacles(pcb_data, ripped_net_id, config, obstacles,
-                                              attraction_path=_attr, reverse_direction=_rev)
+                                              lane_path=_attr, reverse_direction=_rev)
 
         # A victim whose main re-route fails BARE strands, and the #85
         # arbitration then abandons the (successful) tap rip-up that ripped

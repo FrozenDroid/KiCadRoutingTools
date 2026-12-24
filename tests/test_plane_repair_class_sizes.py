@@ -180,7 +180,7 @@ def test_rescue_escapes_take_the_nets_via():
         asks += name == 'narrow_beyond_pad_entry'
     assert len(sizes) == 4 and all(s[1:] == ('_nvs', '_nvd') for s in sizes), sizes
     assert '_nvs, _nvd = config.net_via(net_id)' in ast.unparse(fn)
-    assert asks == 2, asks
+    assert asks == 3, asks
 
 
 def test_cap_move_reweld_takes_the_nets_sizes():

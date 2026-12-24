@@ -140,6 +140,7 @@ The top-level container returned by both entry points.
 | `paste_apertures` | `List[PasteAperture]` | Every solder-paste OPENING (#962), from `paste_apertures.build_paste_apertures`. Sources: `pad` (a pad on a paste layer, grown by its resolved paste margin -- pad, then footprint, then board setup, per axis, ratio and margin independently, clamped at -size/2 except for a custom pad, which KiCad does not clamp), `paste_only_pad` (a pad on a paste layer with no copper, e.g. windowpanes) and `graphic` (a paste-layer shape, e.g. esp_prog U2's F.Paste tab). Which nets an opening concerns is `paste_apertures.aperture_nets` (the per-net lists `apertures_by_net` / `apertures_for_net` are memoised): a pad opening its pad's net, a graphic or paste-only one the nets of the owner's copper it overlaps. Both parse paths feed the one builder, and the GUI's pre-step re-sync rebuilds it from the live board (`resync_live_paste_apertures`) once the parts are current, so a part moved in the session moves its openings |
 | `graphic_copper_unmeasured` | `List[dict]` | Footprint copper the parser does NOT model, per owner (`{owner_ref, kind, reason}`, kind `logo` / `curve` / `text`), so the off-outline grade can say what it did not measure (#962) |
 | `sense_branches` | `List[SenseBranch]` | One entry per KiCad group named `sense:<REF>.<PAD>` (#1279, `sense_branch.py`): a protected Kelvin sense branch whose join pad is `REF.PAD`, its member copper resolved by uuid, its sense pads, and the `reason` it is refused when it cannot be protected. Both parse paths resolve it the same way (`board.Groups()` on the live board) and `compare_pcb_data` diffs it. Separate from `groups` |
+| `copper_groups` | `Dict[str, FrozenSet[str]]` | Every KiCad `(group ...)` member by uuid, as `{uuid: names}`: the name of the group that lists it and of every group that group is nested in -- what a rule's `memberOfGroup()` reads of a track or a via (`DesignRules.track_item` / `via_item` carry it; the scoped clearance channel and check_drc price a grouped track or via with it). Both file dialects; both parse paths read it from the board file's text (`extract_copper_groups`). `{}` on a board with no group |
 
 ### `PCBData.get_via_barrel_length`
 
@@ -175,7 +176,7 @@ pads that `net_id`'s copper may ignore because a footprint's
 | `drill` | float | Drill diameter (0 for SMD, > 0 for through-hole). Oval/slot drills (`(drill oval w h)`) report `max(w, h)` so they keep `> 0` / through-hole semantics. Read in exponent form too: `(drill 1e-06)` is 1 nm, not 1 mm. |
 | `drill_w`, `drill_h` | float | A slot drill's size in the PAD frame (`0` = round). Use `pad_drill_capsule` / `pad_drill_circles` ([helpers](#pad-and-copper-helpers)) for the real slot geometry, not `drill` |
 | `hole_x`, `hole_y` | Optional[float] | The drill position when the pad's copper is OFFSET from it (`(drill (offset x y))`, castellated-module paddles); `None` = the hole is at `global_x`/`global_y`. `global_x`/`global_y` is always the COPPER centre |
-| `polygons` | Optional[List[List[Tuple]]] | A custom pad's real copper outline(s), or a chamfered-rect pad's outline, GLOBAL mm (see below); `None` for ordinary pads, which `size_x`/`size_y` model exactly |
+| `polygons` | Optional[List[List[Tuple]]] | A custom pad's real copper outline(s), or a chamfered-rect or trapezoid pad's outline, GLOBAL mm (see below); `None` for ordinary pads, which `size_x`/`size_y` model exactly |
 | `pinfunction` | str | Pin function from the schematic (`'TX'`, `'~RESET'`) |
 | `pintype` | str | Pin electrical type (`'passive'`, `'input'`, `'power_in'`) |
 | `pad_type` | str | Pad kind: `'smd'`, `'thru_hole'`, `'np_thru_hole'`, `'connect'`. NPTH pads carry **no copper** (their size is just the mask opening, even when `layers` lists `*.Cu`), so copper-clearance checks skip them; only their drill hole matters. |
@@ -233,6 +234,17 @@ polygon, and the two agree to within pcbnew's arc error. `shape` reads
 padstack keeps its box. A paste opening with a positive margin is the grown
 box (a superset); at zero or a negative margin it is the copper outline.
 
+A **trapezoid** pad -- `trapezoid` with `(rect_delta dx dy)` -- carries its
+outline in `polygons` the same way (#2103): each corner moves by half the
+delta, as pcbnew builds it, so `dx` shortens the pad's +x side and lengthens
+its -x side, and `dy` widens its +y side and narrows its -y side, all in the
+pad's own frame, turned by its absolute angle about the copper centre
+(`trapezoid_pad_polygon`; the live path takes pcbnew's effective polygon).
+`size_x`/`size_y` are the pad's box grown by `|dy|` across and `|dx|` along, so
+a reader of the box alone still holds all of the copper. A trapezoid with no
+delta is its rectangle and carries no outline; a per-layer padstack keeps its
+grown box. Its paste opening follows the chamfered rule above.
+
 ### `Segment`
 
 | Field | Type | Meaning |
@@ -249,7 +261,7 @@ box (a superset); at zero or a negative margin it is the copper outline.
 | `owner_ref` | str | For copper drawn **inside a footprint**, the disambiguated footprint key that owns it (`'U2'`, `'TP4~2'`); `''` for board-level graphics and every routed track (#908). It is what lets a DRC report name the object the way KiCad does — `net_0 [Polygon(U2)]` beside KiCad's *"Polygon [\<no net\>] of U2 on F.Cu"* — and what scopes the own-pad obstacle lift to the owning part. |
 | `drawn_width` | Optional[float] | Graphic copper only: the stroke AS DRAWN (#962). `width` models a filled shape drawn at stroke 0 at the fab track width, which is right for an obstacle and wrong for a measurement; check_drc measures graphic copper with this (`check_drc.copper_width`: the off-outline grade, copper and hole clearance, #1952). An UNFILLED shape whose file stroke is 0 is stroked at `UNSTROKED_SHAPE_WIDTH` (0.1 mm), as pcbnew's reader strokes it (paste graphics too). A polygon's `(arc ...)` point entries are linearized in order (`poly_points_with_arcs`; the pcbnew builder linearizes the live chain's arcs with the same function, so both paths emit the same segments). `None` for tracks |
 | `graphic_kind` | str | Graphic copper only: the primitive (`'line'`, `'arc'`, `'poly'`, `'rect'`, `'circle'`; a footprint rect at a non-cardinal angle reads `'poly'`, as pcbnew loads it). `''` for tracks |
-| `graphic_circle` | Optional[Tuple] | For a circle, its TRUE `(cx, cy, r)`: the outline is a 16-gon whose chord midpoints sit 1.9% of r inside the curve, so a reach measured on the chords under-reads |
+| `graphic_circle` | Optional[Tuple] | For a circle, its TRUE `(cx, cy, r)`: the outline is an inscribed polygon (`circle_outline_points`: sagitta at most 5 um, at least 16 vertices, a multiple of 8) whose chords sit inside the curve, so a reach measured on the chords under-reads |
 | `graphic_filled` | bool | A closed graphic (poly/rect/circle) whose interior is copper, by KiCad's loader rules (a `(fill ...)` token; without one a poly is filled and a rect or circle only at stroke 0). The segments model only the outline; the off-outline grade reads this to look inside |
 | `graphic_ring` | Optional[Tuple] | For a FILLED closed graphic, its outline vertices as one tuple shared by every segment of the shape; `None` otherwise (#1181). The obstacle map stamps the interior it encloses, check_drc grades copper inside it (`check_drc.filled_graphic_shapes`), and for board-level copper the connectivity graph joins whatever lies inside it. Both parse paths set it |
 | `sense` | str | The protected `sense:<REF>.<PAD>` group this track is a member of (#1279), `''` otherwise. Drives the routing rule: for its own net the copper is foreign except on the join pad, and never a place to attach |
@@ -384,6 +396,7 @@ layers only.
 | `board_edge_contours` | List[List[Tuple]] | Inner Edge.Cuts contours that enclose pads (#505): not cutouts (that would put the pads off-board) but still milled edges, so copper keeps its edge clearance from them |
 | `min_clearance_used` | Optional[float] | The smallest copper clearance a routing step actually used this run (`None` until one records it); the routers fold it into the `.kicad_pro` DRC floor |
 | `stackup` | List[StackupLayer] | Physical stackup, top to bottom (empty if the board has none) |
+| `solder_masks` | Dict[str, Tuple[float, float]] | `{'F.Mask': (thickness mm, epsilon_r), ...}` from the stackup, which leaves masks out; Er 3.3 (KiCad's default) when none is declared, a side absent when it has no thickness. Read by the microstrip impedance models |
 | `board_thickness` | Optional[float] | The board thickness in mm a through via is drilled through (`board_thickness_mm`, both parse paths): the stackup entries summed (copper and dielectric; the masks are not entries, so a stock 1.6 mm board reads 1.58), else the declared `(general (thickness ...))`, else `None`. Never a 1.6 default: `None` leaves the drill aspect-ratio floor inert (#502) |
 | `keepouts` | List[dict] | KiCad keepout rule areas (board-level AND footprint-owned): `{'polygon': [...], 'holes': [...], 'layers': set, 'tracks_allowed': bool, 'vias_allowed': bool, 'copper_pour_allowed': bool, 'pads_allowed': bool, 'footprints_allowed': bool, 'in_footprint': bool, 'owner': str, 'name': str}` (`name` is the area's `(name ...)`, `''` without one: a `.kicad_dru` area predicate names it; `owner` is the key of the footprint a footprint-owned area sits in, `''` for a board-level one; a pad or footprint inside an area that forbids it is KiCad's `items_not_allowed`, graded by `legality.rule_area_item_findings`, #1451) |
 | `pad_to_paste_clearance`, `pad_to_paste_clearance_ratio` | float | The board-level paste margin and ratio from `(setup ...)`, the last term of a pad's paste-margin resolution (#962) |
@@ -711,7 +724,7 @@ actually consumes: board info (layers, bounds, and the stackup layer by layer:
 name, type, thickness, epsilon_r, loss tangent), nets, duplicate references,
 footprint locks, sheet fields and net-tie groups, footprint and per-pad
 geometry (position, size, `rect_rotation`, `roundrect_rratio`,
-`local_clearance`, `zone_connection` (pad and footprint), drill, layers, and a custom or chamfered pad's `polygons`, compared as
+`local_clearance`, `zone_connection` (pad and footprint), drill, layers, and a custom, chamfered or trapezoid pad's `polygons`, compared as
 the UNION each path describes -- pcbnew merges the primitives into one ring,
 the text parser keeps one per primitive -- by `_polygon_union_excess`, both
 ways), track and via geometry (matched as a multiset, not just counts; net 0
@@ -755,6 +768,7 @@ large file:
 | `extract_nets(content, kicad_version=0)` | `(Dict[int, Net], Dict[str, int])` — nets and name→id; the dialect is read from the content, `kicad_version` is kept for callers |
 | `extract_footprints_and_pads(content, nets, name_to_id=None, duplicates=None, board_copper=None)` | `(Dict[str, Footprint], Dict[int, List[Pad]])` — `duplicates`, if given, is FILLED with the duplicate-reference counts; `board_copper` (the board's copper layers) puts a plated pad on all of them, as pcbnew does |
 | `extract_groups(content, footprints)` | `Dict[str, List[str]]` — `PCBData.groups` |
+| `extract_copper_groups(content)` | `Dict[str, FrozenSet[str]]` — `PCBData.copper_groups` |
 | `iter_footprint_blocks(content)` | yields `(start, end, fp_text, raw_reference, key)` per block in FILE ORDER — the one place that decides what a block is CALLED |
 | `disambiguate_references(raw_refs)` | ordered raw references -> ordered unique keys, by file-order ordinal |
 | `footprint_raw_reference(fp_text)` | the name a block claims, before disambiguation |

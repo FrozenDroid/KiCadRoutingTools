@@ -109,6 +109,7 @@ def get_dialog_settings(dialog):
         'track_proximity_distance': dialog.track_proximity_distance.GetValue(),
         'track_proximity_cost': dialog.track_proximity_cost.GetValue(),
         'keep_away': dialog.keep_away.GetValue(),
+        'net_priority': dialog.net_priority.GetValue(),
         'net_clearances_path': dialog.net_clearances_path.GetValue(),
         'keep_away_free': dialog.keep_away_free.GetValue(),
         'keep_away_cost': dialog.keep_away_cost.GetValue(),
@@ -136,6 +137,7 @@ def get_dialog_settings(dialog):
         'mps_reverse_rounds': dialog.mps_reverse_rounds.GetValue(),
         'mps_layer_swap': dialog.mps_layer_swap.GetValue(),
         'keep_input_copper': dialog.keep_input_copper.GetValue(),
+        'class_track_widths': dialog.class_track_widths.GetValue(),
         'smoothing': dialog.smoothing.GetValue(),
         'force_reroute': dialog.force_reroute.GetValue(),
         'mps_segment_intersection': dialog.mps_segment_intersection.GetValue(),
@@ -146,8 +148,6 @@ def get_dialog_settings(dialog):
         # Bus routing options
         'bus_enabled': dialog.bus_enabled.GetValue(),
         'bus_detection_radius': dialog.bus_detection_radius.GetValue(),
-        'bus_attraction_radius': dialog.bus_attraction_radius.GetValue(),
-        'bus_attraction_bonus': dialog.bus_attraction_bonus.GetValue(),
         'bus_min_nets': dialog.bus_min_nets.GetValue(),
 
         # Guide corridor (issue #7)
@@ -262,6 +262,9 @@ def get_dialog_settings(dialog):
         'fanout_qfn_allow_via_in_pad': dialog.fanout_tab.qfn_options.allow_via_in_pad.GetValue(),
         # By NAME: the choice lists the board's own copper layers.
         'fanout_qfn_layer': dialog.fanout_tab.qfn_options.qfn_layer.GetStringSelection(),
+        # The QFN lattice option (experimental, off by default): one dict,
+        # keyed by its plan param names.
+        'fanout_qfn_lattice': dialog.fanout_tab.qfn_options.lattice_config(),
 
         # Planes tab settings
         'planes_net_panel_checked': list(dialog.planes_tab.net_panel.get_selected_nets()),
@@ -286,6 +289,7 @@ def get_dialog_settings(dialog):
         'planes_min_thickness': dialog.planes_tab.create_options.min_thickness.GetValue(),
         'planes_plane_max_iterations': dialog.planes_tab.create_options.plane_max_iterations.GetValue(),
         'planes_voronoi_seed_interval': dialog.planes_tab.create_options.voronoi_seed_interval.GetValue(),
+        'planes_thermal_pad_min': dialog.planes_tab.create_options.thermal_pad_min.GetValue(),
         # Repair mode options
 
         # AI tab settings (issue #40; backend selection #503). Model/effort
@@ -317,6 +321,9 @@ def get_dialog_settings(dialog):
         'labels_options': dialog.labels_tab.labels_options.get_config(),
         # Autorouter sub-tab: its options, keyed by the CLI's param names.
         'autoroute_options': dialog.autoroute_tab.get_config(),
+        # Bus tab: its options, keyed by route_bus.py's param names, and the
+        # python the step runs under.
+        'bus_options': dialog.bus_tab.get_config(),
 
         # Log content
         'log_content': dialog.log_text.GetValue(),
@@ -483,6 +490,8 @@ def restore_dialog_settings(dialog, settings):
         dialog.track_proximity_cost.SetValue(settings['track_proximity_cost'])
     if 'keep_away' in settings:
         dialog.keep_away.SetValue(settings['keep_away'])
+    if 'net_priority' in settings:
+        dialog.net_priority.SetValue(settings['net_priority'])
     if 'net_clearances_path' in settings:
         dialog.net_clearances_path.SetValue(settings['net_clearances_path'])
     if 'keep_away_free' in settings:
@@ -538,6 +547,8 @@ def restore_dialog_settings(dialog, settings):
         dialog.mps_layer_swap.SetValue(settings['mps_layer_swap'])
     if 'keep_input_copper' in settings:
         dialog.keep_input_copper.SetValue(settings['keep_input_copper'])
+    if 'class_track_widths' in settings:
+        dialog.class_track_widths.SetValue(settings['class_track_widths'])
     if 'smoothing' in settings:
         dialog.smoothing.SetValue(settings['smoothing'])
     if 'force_reroute' in settings:
@@ -556,10 +567,6 @@ def restore_dialog_settings(dialog, settings):
         dialog.bus_enabled.SetValue(settings['bus_enabled'])
     if 'bus_detection_radius' in settings:
         dialog.bus_detection_radius.SetValue(settings['bus_detection_radius'])
-    if 'bus_attraction_radius' in settings:
-        dialog.bus_attraction_radius.SetValue(settings['bus_attraction_radius'])
-    if 'bus_attraction_bonus' in settings:
-        dialog.bus_attraction_bonus.SetValue(settings['bus_attraction_bonus'])
     if 'bus_min_nets' in settings:
         dialog.bus_min_nets.SetValue(settings['bus_min_nets'])
 
@@ -821,6 +828,8 @@ def restore_dialog_settings(dialog, settings):
         _ql = dialog.fanout_tab.qfn_options.qfn_layer
         _qi = _ql.FindString(str(settings['fanout_qfn_layer']))
         _ql.SetSelection(_qi if _qi >= 0 else 0)
+    if isinstance(settings.get('fanout_qfn_lattice'), dict):
+        dialog.fanout_tab.qfn_options.set_lattice_config(settings['fanout_qfn_lattice'])
 
     # Restore planes tab settings
     # (No mode restore since #562: the tab is pour-creation only, so a
@@ -874,6 +883,9 @@ def restore_dialog_settings(dialog, settings):
     if 'planes_voronoi_seed_interval' in settings:
         dialog.planes_tab.create_options.voronoi_seed_interval.SetValue(
             settings['planes_voronoi_seed_interval'])
+    if 'planes_thermal_pad_min' in settings:
+        dialog.planes_tab.create_options.thermal_pad_min.SetValue(
+            settings['planes_thermal_pad_min'])
     # Repair mode options
 
     # Restore AI tab backend/model/effort (issue #40; #503). Per-backend
@@ -917,6 +929,8 @@ def restore_dialog_settings(dialog, settings):
         dialog.labels_tab.labels_options.set_config(_labels)
     if isinstance(settings.get('autoroute_options'), dict):
         dialog.autoroute_tab.set_config(settings['autoroute_options'])
+    if isinstance(settings.get('bus_options'), dict):
+        dialog.bus_tab.set_config(settings['bus_options'])
     if 'placement_last_workdir' in settings and settings['placement_last_workdir']:
         dialog.placement_tab.restore_last_workdir(
             settings['placement_last_workdir'])

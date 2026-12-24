@@ -221,8 +221,8 @@ All of these are also available inside KiCad without leaving the plugin - see [A
 **Option C: Command Line -- route a whole board with `autoroute.py`**
 
 ```bash
-# Route the whole board: planes, fanouts, decap clearance, diff pairs and route
-# passes, chosen from the board's own rules, footprints and nets
+# Route the whole board: planes, buses (experimental, with --bus-step), fanouts, decap
+# clearance, diff pairs and route passes, chosen from the board's own rules, footprints and nets
 python3 py_router/autoroute.py my_board.kicad_pcb routed.kicad_pcb
 
 # See its plan first, without running anything
@@ -238,7 +238,7 @@ plugin's **Auto › Autorouter** tab runs the same script on the open board.
 **Option D: A hand-built chain (the manual / expert path)**
 
 When a board needs steps `autoroute.py` does not take -- impedance control, length
-matching, keep-away rules, buses, a particular plane map, or a net class that is a
+matching, keep-away rules, round edits to a bus, a particular plane map, or a net class that is a
 real requirement rather than aspirational -- run the tools yourself, the kind of chain
 `/plan-pcb-routing` plans:
 
@@ -299,7 +299,7 @@ The full button-to-skill map is in [Claude Skills - Plugin GUI Integration](docs
 
 Three ways to install:
 
-**A. KiCad Plugin and Content Manager (PCM)** — the recommended path for end users, and it needs no extra repository URL: the package has been in the **official KiCad repository** (the one KiCad ships with, `gitlab.com/kicad/addons`) since v0.15.6. Open the PCM from the KiCad main window, leave the repository dropdown on *KiCad official repository*, go to the **Plugins** tab, search for `routing`, select *KiCad Routing Tools* and click **Install**, then **Apply Changes** at the bottom. If it is not listed, the PCM is serving a cached catalogue — press **Refresh** and look again. Versions are published with status `testing` rather than `stable`, which the PCM shows in the Status column but does not hide or block; `kicad_version` is a *minimum*, so the 9.0 entry installs on KiCad 10 as well. On first launch, the plugin checks the Python packages listed in `requirements.txt` (`numpy`, `scipy`, `shapely`, and the optional `Pillow`, without which only board renders and the placement preview are off) and offers a one-click pip install for any that are missing **or too old** into KiCad's Python. Do not assume KiCad supplies them: what it bundles varies by version and platform, and KiCad 10 on macOS ships no `numpy` at all. The check reports the version and the file path the *running* interpreter imports — KiCad's Python is often not the one `pip show numpy` answers for in a terminal.
+**A. KiCad Plugin and Content Manager (PCM)** — the recommended path for end users, and it needs no extra repository URL: the package has been in the **official KiCad repository** (the one KiCad ships with, `gitlab.com/kicad/addons`) since v0.15.6. Open the PCM from the KiCad main window, leave the repository dropdown on *KiCad official repository*, go to the **Plugins** tab, search for `routing`, select *KiCad Routing Tools* and click **Install**, then **Apply Changes** at the bottom. If it is not listed, the PCM is serving a cached catalogue — press **Refresh** and look again. Versions are published with status `testing` rather than `stable`, which the PCM shows in the Status column but does not hide or block; `kicad_version` is a *minimum*, so the 9.0 entry installs on KiCad 10 as well, and `kicad_version_max` (10.99) keeps it off KiCad 11, which bundles no Python for this plugin to run in (#2245). On first launch, the plugin checks the Python packages listed in `requirements.txt` (`numpy`, `scipy`, `shapely`, and the optional `Pillow`, without which only board renders and the placement preview are off) and offers a one-click pip install for any that are missing **or too old** into KiCad's Python. Do not assume KiCad supplies them: what it bundles varies by version and platform, and KiCad 10 on macOS ships no `numpy` at all. The check reports the version and the file path the *running* interpreter imports — KiCad's Python is often not the one `pip show numpy` answers for in a terminal.
 
 **B. PCM "Install from File…" using the release zip** — for a release newer than the one the official catalogue currently carries, for a pinned older version, or for an offline machine. Each [GitHub Release](https://github.com/drandyhaas/KiCadRoutingTools/releases) ships a ready-to-install PCM package zip named `KiCadRoutingTools-<version>.zip` (a single cross-platform archive bundling the prebuilt Rust binaries for all platforms — **not** the auto-generated "Source code (zip)"). To install it:
 
@@ -372,17 +372,22 @@ python3 package_pcm.py --binary-dir ./path/to/release/artifacts
   [`autoroute.py`](docs/utilities.md#deterministic-plan-router-autoroutepy) as a
   subprocess on a snapshot of the open board (with its `.kicad_pro` / `.kicad_dru`),
   in a temp work folder. Its **Plan** pane shows what it read off the board -- the
-  design rules and where they came from, the planes, the parts it fans out and the
-  ones it does not, with why, the diff pairs and power nets -- and its **Steps**
+  design rules and where they came from, the planes, the buses its bus step will
+  route whole (and the ones it leaves, with why, or why the step cannot run here),
+  the parts it fans out and the ones it does not, with why, the diff pairs and
+  power nets -- and its **Steps**
   checklist one row per step, pending / running (time ticking) / done / FAILED /
   skipped, with each step's result (escapes and grazes, caps moved, pairs routed,
   each route pass's open nets and DRC, which pass shipped, why a pass did not run);
   the rows the run adds (a fanout's next rung, a re-fan) appear as they start.
+  The bus step's row follows that step's own progress events while it runs: its
+  result shows the latest event and how many of its group's stages and buses have
+  finished, and selecting it lists the step's groups, buses and stages.
   Selecting a row shows its command line, decisions, summary and log tail (a failed
   one its exit code and error). Options: *Finish only* (`--finish`), *Effort factor*
   (`--effort-factor`), *Plane layer cost* (`--plane-layer-cost`), *Board's own rules*
-  (`--board-rules`), *Start at the fab floor* (`--floor-first`), *Keep placement* (`--keep-placement`), *Write filled zones*
-  (`--write-fill`). **Stop** kills the
+  (`--board-rules`), *Start at the fab floor* (`--floor-first`), *Keep placement* (`--keep-placement`), *Bus step, experimental*
+  (`--bus-step`), *Write filled zones* (`--write-fill`). **Stop** kills the
   run and its steps. **Apply Result to Board** makes the open board match the shipped
   result -- footprint poses (the decap step moves caps), tracks and vias (live copper
   the result does not have is removed), the zones with their fills (not refilled), and
@@ -419,8 +424,17 @@ python3 package_pcm.py --binary-dir ./path/to/release/artifacts
 - BGA fanout with exit margin, escape direction, differential pair support, and plane-net ball drops
 - Escape method: auto (channel router, under-pad retry), channel, under-pad for dense fully-populated BGAs (issue #122), or dog-bone — see [BGA Fanout](py_router/bga_fanout/README.md#escape-methods)
 - "Optimize decoupling cap placement" option (off by default) — after fanout, nudges decoupling caps off foreign-net fanout vias and toward same-net balls — see [Decap Clearance Repair](docs/utilities.md#decap-clearance-repair-place_fanout_clearancepy)
-- QFN fanout with extension length, escape layer, and an under-pad (via-drop) escape
+- QFN fanout with extension length, escape layer, and an under-pad (via-drop) escape; it fans the part out by `qfn_fanout`'s default method, `auto` -- the part's lattice on a board with inner copper layers, the stub fanout on one without (see [QFN Fanout](py_router/qfn_fanout/README.md#the-lattice-method---method-lattice))
+- **Lattice fanout** (experimental, off by default): ticked on the QFN panel, Fanout runs the [QFN lattice](awx/README.md#a-row-parts-lattice-qfn_latticepy-opt-in) (`awx/qfn_lattice.py`) for the selected part instead -- every lane of the part (the net selection is not used), with its *Partner parts* (a connector or another row part its nets go to, `--component` each), its own *Lattice escalation* (`off` by default, not the shared Escalation) and *Keep each decap's via room* (`--cap-room`), its sizes from the shared panel's override boxes (an unticked one is the board's Default net class). It runs as a **child process** on a snapshot of the open board with the CLI's own command line, so a GUI run and a terminal run of the same arguments are the same run (and, with `REDO_MANIFEST` set, the same `redo_commands.sh` line). It runs under KiCad's own Python, or the Bus tab's *Python* when that is set, probed first, and says why when that one cannot load it. When it ends the open board is made to match its output, as the Bus tab applies its step's: its tracks and vias (a via in solder declared Type VII), the net class `lattice_rung` its escalation declares, the design rules and records; the zones are refilled
 - Net selection for fanout operations
+
+**Bus Tab** (the bus step, [`awx/route_bus.py`](docs/bus-routing.md#buses-between-two-arrays-the-topo-bus-step-experimental), experimental):
+- Runs the step as a **child process** on a snapshot of the open board, in a temp work folder -- its solver, OR-Tools, is never loaded into KiCad's process -- with the CLI's own command line, so a GUI run and a terminal run of the same arguments are the same run (and, with `REDO_MANIFEST` set, the same `redo_commands.sh` line)
+- **Buses**: on first showing, `route_bus.py --find` at the shared sizes lists the buses it would route (source -> destinations, nets, why), each checked, and the ones it does not take with why. Uncheck, reorder (the order is the routing order), add or edit a bus -- a source array and a SET of destinations (`U1:U4+U3`) -- and the run names each checked bus with `--bus`; left as found, it names none and the step finds the same buses itself
+- **Options**: the step's own -- rounds, feedback rounds, the fanout track width, the ladder's first K nets, stages in one process, packing each round's laid lanes (off by default), a round-edits file -- and its sizes from the shared panel's override boxes (Min Clearance as `--clearance-ceiling` with the Clearance ceiling box ticked, else `--clearance`; an unticked one omitted, which the step resolves from the board's Default class as `route.py` does)
+- **Python**: the step needs OR-Tools beyond what routing needs. It keeps KiCad's `pcbnew` out of its processes (OR-Tools cannot share one with it), so KiCad's own Python serves once OR-Tools is installed in it. **Check Python** probes the step's python in a child process and says what is missing (**Install OR-Tools** pip-installs it there, and **Use It** offers a `python3` on PATH that is ready); the *Python* field picks another interpreter for the step
+- **Progress** from the step's events file (`<OUT>.bus/events.jsonl`): one row per group, per bus and per stage (capture, the group's ends model with each solve and check, routing, merge, grade; each bus's fanout, solve, coupled solve, loop, lay), each with its state, time and result (a bus's lanes, vias, copper, open nets, DRC, walled balls); the gauges count the group's stages ended and the buses finished, and a solve shows its elapsed time. The step's console goes to the Log tab
+- **Stop**, **Apply Result to Board** (as the Autorouter tab: tracks and vias -- the lanes KiCad-locked --, poses, zones, the design rules and the records, the bus nets' protection among them), **Open Folder**, **Open Log**
 
 **Planes Tab** (pour creation only since #562 — plane repair runs inside
 every route, and the route step welds plane pads into the pour):
@@ -470,7 +484,7 @@ All `--nets` options support fnmatch-style wildcards and exclusion patterns:
 
 `autoroute.py` routes a whole board with no agent (the other way is the
 `/plan-pcb-routing` skill): it reads the board's rules, footprints and nets, plans the
-chain (planes, fanouts, decap clearance, diff pairs, route passes) and runs it, each
+chain (planes, buses with `--bus-step`, fanouts, decap clearance, diff pairs, route passes) and runs it, each
 step as its own process. The commands below are the tools it runs, for a hand-built
 chain.
 
@@ -963,7 +977,7 @@ One-line summaries below (all of these modules live in `py_router/`); the
 | `obstacle_costs.py` | Stub and track proximity cost calculations |
 | `sense_branch.py` | Protected Kelvin sense branches (#1279), declared by a KiCad group named `sense:<REF>.<PAD>` (the join pad): the member copper and its sense pads are foreign to their own net except on the join pad, so new copper joins the branch only there |
 | `net_keepouts.py` | Net-filtered copper keep-outs from the board's `.kicad_dru` (`disallow` rules on a named rule area): the regions, stamped into the obstacle map only while a net a rule binds routes, and the audit of bound-net copper the shipped board has inside one |
-| `area_clearance.py` | Clearance and track-width rules scoped by a rule area (`A.insideArea('ROOM')`), routed to as KiCad binds them, per item: the regions, the composition of every keep-out stamp over them (class values outside an area, the rule's value inside), the pair reading the post-route passes share, the split of a track where it leaves a tightened area, and the necking of a track where it needs a room's width |
+| `area_clearance.py` | Clearance and track-width rules scoped by a rule area (`A.insideArea('ROOM')`) or by a part's courtyard (`A.insideCourtyard('U1')`), routed to as KiCad binds them, per item: the regions, the composition of every keep-out stamp over them (class values outside an area, the rule's value inside), the pair reading the post-route passes share, the split of a track where it leaves a tightened area, the necking of a track where it needs a room's width, and the widening of one below a room's track-width minimum where it keeps its clearance |
 | `keep_away.py` | Pairwise keep-away between net groups (#1146): the per-net band cost and the in-band report; the design brief's `keep_away` rules, read for the router and the placement grade alike (#1253) |
 | `bresenham_utils.py` | Bresenham line-walking utilities for grid-based segment operations |
 | `geometry_utils.py` | Shared geometry calculations (point-to-segment distance, segment intersection, UnionFind) |
@@ -1004,6 +1018,7 @@ Key functions in `py_tools/analyze_power_paths.py` (used by `/analyze-power-nets
 - `classify_component(components, ref, role, current_rating_ma, notes, supply_nets, input_nets)` - Set component classification (`supply_nets` names the rails of a part whose pads carry no pintype and whose nets are not rail-named, a source's outputs; `input_nets` names a source's inputs and replaces what its pins say)
 - `trace_power_paths(pcb, components)` - Trace each load upstream (regulators entered output to input only) to the source feeding it
 - `get_power_net_recommendations(pcb, components, paths)` - Get recommended track widths (a sink's rating is charged once per net; a source's rating is a limit, never a load)
+- `save_power_analysis(board, components, paths)` - Record the classification and net currents in the board's records, which every route step reads to judge which pads of a power net carry current (`pads_without_current`; the trunk is routed at width first, a branch to a pad that carries none at the default width). The core lives in `py_router/power_paths.py`; this module re-exports it
 
 ### Optimization
 
@@ -1030,7 +1045,8 @@ Key functions in `py_tools/analyze_power_paths.py` (used by `/analyze-power-nets
 | `cleanup_pipeline.py` | The one ordered post-route cleanup pipeline both routing fronts run |
 | `improvement_gate.py` | Never ship a board a run made worse (#600): reverts the step when connectivity regressed |
 | `fix_kicad_drc_settings.py` | Write the routed floors into the output's `.kicad_pro` so KiCad's DRC grades what was routed |
-| `protected_nets.py` / `tool_records.py` | Records later steps must honour (matched groups, routed pairs, impedance, pour promises), kept on the board and in the `.kicad_pro` |
+| `protected_nets.py` / `tool_records.py` | Records later steps must honour (matched groups, routed pairs, impedance, pour promises, the power analysis), kept on the board and in the `.kicad_pro` |
+| `power_paths.py` | The power analysis core: part roles, current tracing, and which pads of a power net carry current (`pads_without_current`), read by the route step (trunk first, branches at the default width) and re-exported by `py_tools/analyze_power_paths.py` for the `/analyze-power-nets` skill |
 
 ### I/O and Utilities
 
@@ -1125,7 +1141,7 @@ The shared option groups — geometry, power-net widths, algorithm/strategy, pro
 - No push-and-shove (routes around obstacles, doesn't move them)
 - Micro, blind and buried vias one span per route step: `route.py --via-span TOP BOTTOM` lays vias that join only that run of copper layers and routes on those layers ([Configuration](docs/configuration.md#via-span)); `route_diff.py`, `bga_fanout.py` and `qfn_fanout.py` take the same flag; `repair_planes.py` and the route step's plane finalize lay their taps as vias of the span; one search does not choose between via types, and `route_planes.py`'s stitch and thermal vias are through vias
 - No coarse grid assignment before detailed routing to plan overall topology
-- Area-scoped design rules in part: a `.kicad_dru` rule conditioned on a rule area is honoured as a (net-filtered) `disallow` keep-out, and a clearance or track-width rule whose condition is one area predicate, or an OR of them, is routed to inside the area (see [Configuration](docs/configuration.md)); a rule with further condition terms is not routed to (the run reports it), and a diff pair that has to pass an area raising the clearance above its gap is built at the area's value for the run (disclosed per pair; one that need not pass it is kept out of it); `check_drc.py` grades them by where each track, via and pad stands
+- Area-scoped design rules in part: a `.kicad_dru` rule conditioned on a rule area is honoured as a (net-filtered) `disallow` keep-out, and a clearance or track-width rule whose condition is one area predicate or one courtyard predicate (`A.insideCourtyard('U1')`), or an OR of them, is routed to inside the area or the part's courtyard (see [Configuration](docs/configuration.md)); a rule with further condition terms is not routed to (the run reports it), and a diff pair that has to pass an area raising the clearance above its gap is built at the area's value for the run (disclosed per pair; one that need not pass it is kept out of it); `check_drc.py` grades them by where each track, via and pad stands
 
 ## Contributing
 

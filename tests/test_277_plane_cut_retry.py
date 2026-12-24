@@ -18,6 +18,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'py_router'))
 
+import child_group  # noqa: E402
 import route  # noqa: E402
 from kicad_oracle import ORACLE_WIDTH_MAPS, oracle_net_widths_by_name  # noqa: E402
 
@@ -108,7 +109,7 @@ def _retry_starts_no_child(plane_cut):
     from types import SimpleNamespace
     folder = tempfile.mkdtemp()
     saved = dict(route._PLANE_CUT)
-    popen = route._popen_group
+    popen = child_group.popen_group
     try:
         out = os.path.join(folder, 'out.kicad_pcb')
         shutil.copy(WALLED, out)
@@ -120,12 +121,12 @@ def _retry_starts_no_child(plane_cut):
 
         def no_child(*a, **k):
             raise AssertionError('the retry started a child')
-        route._popen_group = no_child
+        child_group.popen_group = no_child
         os.environ.pop('KICAD_PLANE_CUT_RETRY_CHILD', None)
         assert route._retry_plane_cut(args, 0) == 0
         assert os.listdir(folder) == ['out.kicad_pcb']
     finally:
-        route._popen_group = popen
+        child_group.popen_group = popen
         route._PLANE_CUT.clear()
         route._PLANE_CUT.update(saved)
         shutil.rmtree(folder, ignore_errors=True)
@@ -193,10 +194,10 @@ def _gone(pid, seconds=10):
 
 def test_a_stopped_child_takes_its_own_children_with_it():
     # the retry child runs kicad-cli; a timeout must stop those too
-    proc = route._popen_group(['sh', '-c', 'sleep 60 & echo $$ $!; wait'],
+    proc = child_group.popen_group(['sh', '-c', 'sleep 60 & echo $$ $!; wait'],
                               stdout=subprocess.PIPE, text=True)
     child, grandchild = map(int, proc.stdout.readline().split())
-    route._kill_group(proc)
+    child_group.kill_group(proc)
     assert _gone(child) and _gone(grandchild), (child, grandchild)
 
 

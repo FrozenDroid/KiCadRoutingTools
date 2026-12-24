@@ -83,6 +83,7 @@ source to zero at the radius.
 | `keep_away_free` | `1.5` | Radius around the routed net's own pads where the keep-away band is not priced |
 | `keep_away_cost` | `0.5` | Cost per cell inside a keep-away band (0 = measure and report only) |
 | `plan_probe` | `False` | Marks a config as the global plan's (#589) rough-route PROBE, whose relaxed legality lets probe terminals overlap future nets' copper. Set only on the plan's `replace()` clone — never on a config that emits copper |
+| `island_first` | `False` | A search whose answer is the path alone (the net rescue's window searches, whose failed frontier and iteration counts decide nothing): when both direction probes run to their budget it first searches from the side with fewer seeds, aiming at the other side's seeds and every state that side leaves an unenterable seed by, and answers no route outright when that search runs out of states -- the answer both full searches would give, the forward one often only at its budget. Set by the rescue on its rung routes; never on a search whose frontier feeds rip-up |
 | `ripped_route_avoidance_radius` | `1.0` | Radius around just-ripped routes |
 | `ripped_route_avoidance_cost` | `0.1` | Cost for other nets near a ripped net's former route, reserving it for that net's reroute (the ripped net itself never pays it) |
 
@@ -436,6 +437,12 @@ with the fragility field), else the zone outlines. Nested sub-runs
 (reconciliation laps, finalize repairs) inherit the outer run's list through
 the internal `pour_barriers` kwarg. `KICAD_POUR_GUARD=0` turns the guard off;
 `KICAD_POUR_BARRIER_COST=0` keeps the report and the audit but prices nothing.
+Three places block an island instead of pricing it (entries marked `'block'`,
+`pour_guard.blocking`): the joined piece that the cut-pour repair
+(`pour_cut_exchange`) holds while it moves a route, the base map of a
+`KICAD_PLAN_TOGETHER` plan, and a run with `KICAD_POUR_BARRIER_BLOCK=1`, which
+the bus step (`awx_settings.ROUTER_ENV`) sets for its route.py calls that lay
+routes. A pad tap that would enter a blocked island is refused.
 The account is in `JSON_SUMMARY.pour_guard`:
 
 ```json
@@ -455,7 +462,10 @@ the copper it started with. Both states are graded through fresh fill models
 had is named on the console (`Pour cut (#1260): ...`), in `--json-out` and the
 GUI's `results_data` as `pour_cuts: [{net, open_pads_before,
 open_pads_after}]`, and in `JSON_SUMMARY_MIN.pour_cuts` (the names). The audit
-only reports: it does not fail the run or revert it.
+only reports: it does not fail the run or revert it. A step run with
+`--defer-audits` leaves it to the chain's last route step, whose rows for
+those pours (`since_deferred: true`) count from the first deferring step's
+input board ([deferred-audits.md](deferred-audits.md)).
 
 ##### Pad contacts (#1680)
 
@@ -675,6 +685,13 @@ on the corpus.
 | `neckdown_length` | `2.5` | Length of the pad-entry zone at each pad end: the power width capped at the pad's short side where it fits, narrow only where it does not (#1318). Under `--escalation off` capped at `PAD_ENTRY_NECK_MM` less `neckdown_taper_length` (#1452) |
 | `neckdown_taper_length` | `0.5` | Taper from narrow to full width (0 = abrupt) |
 
+### Branch necks
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `branch_necks` | `False` | `--branch-necks`: under `--escalation off`, an edge to a pad that no other pad of the net joins may run narrow beyond the pad entry |
+| `feed_pads` | `frozenset()` | `--feed-pad`: the (reference, pad number) pairs that never get a branch |
+
 ### Clearance details and DRC margins
 
 | Field | Default | Meaning |
@@ -687,7 +704,7 @@ on the corpus.
 | `edge_floors` | `None` | #1678: `design_rules.EdgeFloors`, each net's edge floor under the board's `.kicad_dru`, installed engine-side by `install_design_rules`. `None` = no rule moves a floor. No CLI flag and no GUI control |
 | `board_edge_declared` | `None` | #1678: what `board_edge_clearance` was before a rule moved it, which the DRC writeback records |
 | `edge_extra_clearance` | `0.0` | #1678: what a map's edge band adds for geometry offset from the routed centreline (a diff pair's members, `net_keepouts.centerline_config`; per layer when the members' half-pitch differs by layer, #1729) |
-| `pour_barriers` | `[]` | #1260: the fill islands of out-of-scope zone nets this run could only cut, `[{net, layer, polygons, clearance}]`, installed by `pour_guard.install_pour_barriers` and priced by `build_base_obstacle_map` and the run's `track_proximity_cache` as a per-cell cost (see "Pour guard (#1260)" above). Engine-computed and inherited by nested sub-runs; no CLI flag and no GUI control (`KICAD_POUR_GUARD=0` reverts). Empty = inert |
+| `pour_barriers` | `[]` | #1260: the fill islands of out-of-scope zone nets this run could only cut, `[{net, layer, polygons, clearance}]` and `block` on one that is a wall, installed by `pour_guard.install_pour_barriers` and priced by `build_base_obstacle_map` and the run's `track_proximity_cache` as a per-cell cost (see "Pour guard (#1260)" above). Engine-computed and inherited by nested sub-runs; no CLI flag and no GUI control (`KICAD_POUR_GUARD=0` reverts). Empty = inert |
 | `same_net_pad_clearance` | `-1.0` | #581: edge-to-edge clearance between **every placed via** and **same-net SMD pads**. `> 0` forbids via-in-pad globally (routing/tap/rescue via placement blocks same-net SMD pads at this clearance; pad-centre swap vias are declined; the #189 in-pad rescue is disabled; the sub-grid via nudge honors it; BGA under-pad escapes run dog-bone, QFN refuses via-in-pad). #962: `> 0` also keeps vias out of the net's solder-paste OPENINGS at the same clearance -- graphic and paste-only openings, and pad openings larger than their pad -- in the routing, plane-via, nudge and seal-hint paths (the fanouts keep their own via-in-pad rules). #2063: the plane step's thermal via array under an exposed pad is exempt from that one pad's keep-out, not from its paste openings or any other pad's keep-out. `-1` **and** `0` preserve pre-#581 behavior exactly (0 keeps only its legacy meaning where `route_planes` passes it explicitly into its stitching via maps). Set from `--same-net-pad-clearance` (planes/route/route_diff/fanout/repair) or auto-read from the persisted `.kicad_pro` record (`kicad_routing_tools.same_net_pad_clearance`); an active flag value is persisted so later chain steps inherit it |
 | `net_clearances` | `{}` | `{net_id: class_clearance_mm}` — per-net **net-class** clearance for KiCad's cross-class rule (see below) |
 | `net_clearance_floor` | `None` | Routing-side floor (max class clearance among the nets being routed this call); set by `set_net_clearances()` |
@@ -697,7 +714,7 @@ on the corpus.
 | `track_partner_clearances` | `{}` | `{frozenset({P, N}): mm}` -- with a "keep pairs apart" track rule (#1295), the pair-exact track-rule value of every diff pair KiCad couples by name (`kicad_dru.coupled_net_pairs`), which `pair_clearance(P, N, kind='track')` reads instead of `track_clearances` (that map raises the partner too). Engine-computed by `kicad_dru.install_track_clearances`; empty on its explicit-dict path (a nested sub-run) and on a board without such a rule, where it is inert |
 | `scoped_clearance` | `None` | The class/type-scoped channel (#1491): a `kicad_dru.ScopedClearanceInstall` over the board's `.kicad_dru` clearance rules whose condition reads only `NetClass`, `Type`, `Pad_Type`, `Via_Type`, `NetName` (#1528, compared as KiCad compares it: case-insensitive, a literal with `*`/`?` a wildcard) and `hasNetclass`/`hasExactNetclass` (joined by `&&`, `\|\|`, `!`; not the #735 track shape; with or without a copper `(layer ...)` clause -- #1897: a rule with one binds on the layers it names only, where it is one more entry of the pair's layer map (`ScopedClearanceRules.resolve_pair`, `kicad_dru.RuledLayers`), last match by file order against the layer's own #498 rule and a scoped rule with no clause; a track or pad on that layer is stamped through `layer_clearance(layer, value, net_id)` / `ScopedClearanceInstall.stamp_layered`, a via at the max over the stack; measured on kicad-cli 10.0.8: it binds track/track and via/track on its layer and via/via; a "keep pairs apart" condition, `... && !A.isCoupledDiffPair()`, is read without that term and binds every pair that reads so except a pair's own P and N -- pair-exact in a verdict (`ScopedClearanceRules.partners`), while a shared obstacle stamp exempts no partner, since it serves the routed nets that are not), such as `A.NetClass == 'CSI' && B.NetClass == 'CSI'`, `A.NetClass == 'HS' && B.Type == 'Pad'` or `A.NetName == '/GND' && B.NetClass == 'HS'`. Matched pair-exact through `design_rules` (A/B commutative, the last matching rule wins, the rule REPLACES the class value, fab-floor pinned). A foreign obstacle is stamped at the max over THIS call's routed nets of (the rule's value where one binds, else the class value) -- `obstacle_clearance` for tracks/vias, `pad_obstacle_clearance(pad)` for pads, and `obstacle_clearance(net_id, graphic=True)` / `layer_clearance(..., graphic=True)` for copper graphic (a net tie's bridge, a tab, a board `gr_*`), which KiCad types `Graphic`: a rule on `B.Type == 'Track'` never binds it and one on `B.Type == 'Graphic'` does, measured on kicad-cli 10.0.6, and `check_drc` grades it so (#1931) -- so a tightening rule raises a stamp and a relaxing rule lowers one only when every routed net is in its scope (route that class in its own call); a net the run leaves open whose own requirement is lower than the shared stamps gets one whole-net retry at its own requirement (`net_rescue.own_requirement_retry`, #1618, which installs a `ScopedClearanceInstall` over that net alone); a relaxing rule another routed net held up is reported in `JSON_SUMMARY.design_rules.scoped_clearance.held_up` and on the console. `pair_clearance` reads it pair-exact, and so do the passes that move copper after routing (octolinear smoothing, graze re-bend, micro-shift, via nudge) and the terminal checks: the `single_ended_routing._seg_foreign_*_dist` / `_pt_foreign_pad_dist` helpers fold the rule by item type when given the `config` (#1561). Installed by `kicad_dru.install_track_clearances` on BOTH its paths (route, route_diff, plane create/repair, oracle sub-routes -- the oracle installs it whenever the rules source carries such a rule -- and the QFN and BGA fanouts through `kicad_dru.install_pair_rule_channels`, #1565, whose `PairRuleVerdicts` prices the pairs a fanout tests itself: `pair_clearance` for the two items' types, then a track rule pair-exact). A nested sub-run (route.py's reconciliation laps, the in-run plane finalize and its reconnect sub-runs) is handed its parent's resolved rules as the internal `scoped_clearance_rules` kwarg (`install_track_clearances(..., scoped_rules=)`), re-bound by net NAME when its board numbers the nets differently (`ScopedClearanceRules.rebind`), because it routes the output file whose `.kicad_dru` is a carry, not the rules' source (#1602: the explicit-dict path used to leave the channel off, and a reconciliation lap shipped copper the main pass had refused). `None` on a board with no such rule, where it is inert. `check_drc` grades the same rules pair-exact. Against the layer channel the LATER rule in the file wins, per pair and layer (KiCad's last match), on both sides through one resolver: `ScopedClearanceRules.resolve_pair` (the scoped value and the layer rules after it) and `kicad_dru.apply_layer_rules`; a stamp site names its obstacle (`layer_clearance(layer, fallback, net_id)` / `pad=`, `stack_clearance(fallback, net_id)`) so the stamp is ordered the same way |
 | `coupled_pair_clearances` | `{}` | `{frozenset({P, N}): {'track': {layer: mm}, 'layer': {layer: mm}, 'stack': mm or None}}` — each diff pair's P<->N clearance where a rule binding the pair is what KiCad grades it at -- a `.kicad_dru` coupled-pair rule (`AB.isCoupledDiffPair()` ANDed into a clearance rule, #1293), the class's implicit "(diff pair)" rule (`diff_pair_gap` below the class clearance, #1542) or a class/type-scoped rule (#1526) -- by `pair_clearance` kind; a layer is listed only where that rule governs it. Engine-computed by `batch_route_diff_pairs` (`route_diff.coupled_pair_floors`), read first by `pair_clearance`; no CLI flag and no GUI control, the rules file is the source. Empty map is inert |
-| `area_clearance` | `None` | The board's clearance and track-width rules scoped by a rule area (#1843, `area_clearance.AreaClearance`), installed with `rules`. `build_base_obstacle_map`, `precompute_net_obstacles`, the stamp functions (`area_clearance.composed`) and the plane builders (`composed_builder`: the via map, the one-layer routing map, the plane connector map, and `precompute_via_placement_obstacles` that mirrors them) compose every keep-out over it: class values outside the areas, the rule's value inside, a ring and the laid copper touching a tightened area held at its value. The post-route passes and the terminal check read it through the distance helpers (`single_ended_routing._area_excess`) and `AreaClearance.pair_value`; the run's tracks are split at a tightened area's edge (`area_clearance.split_results` / `split_run_copper`, generic `split_segments_at_zones`), and necked to a room's track width where they need it (`area_clearance.narrow_tracks`, on the same split helpers). `tests/test_1843_area_paths.py` fails on a stamp path or a pass that does not read it, and on a track-width scan or shipped-width census that does not read a room's width (`area_clearance.room_width_test` / `is_room_neck`; the necks are disclosed by `neck_census` as `area_necks`). `None` (no such rule) leaves every stamp as it was. No CLI flag, no GUI control. |
+| `area_clearance` | `None` | The board's clearance and track-width rules scoped by a rule area (#1843, `area_clearance.AreaClearance`) or by a part's courtyard (`A.insideCourtyard('U1')`: a region like a rule area's, `area_clearance.courtyard_eligible`), installed with `rules`. `build_base_obstacle_map`, `precompute_net_obstacles`, the stamp functions (`area_clearance.composed`) and the plane builders (`composed_builder`: the via map, the one-layer routing map, the plane connector map, and `precompute_via_placement_obstacles` that mirrors them) compose every keep-out over it: class values outside the areas, the rule's value inside, a ring and the laid copper touching a tightened area held at its value. The post-route passes and the terminal check read it through the distance helpers (`single_ended_routing._area_excess`) and `AreaClearance.pair_value`; the run's tracks are split at a tightened area's edge (`area_clearance.split_results` / `split_run_copper`, generic `split_segments_at_zones`), necked to a room's track width where they need it (`area_clearance.narrow_tracks`, on the same split helpers), and drawn at a room's track-width minimum where that is above their own (`raise_tracks`; `raised_run_copper` for the copper laid without the per-route pass, where a piece keeps its clearance that wide; every track shipped below a minimum is disclosed by `width_shortfall_census` as `area_width_shortfalls`). `tests/test_1843_area_paths.py` fails on a stamp path or a pass that does not read it, and on a track-width scan or shipped-width census that does not read a room's width (`area_clearance.room_width_test` / `is_room_neck`; the necks are disclosed by `neck_census` as `area_necks`). `None` (no such rule) leaves every stamp as it was. No CLI flag, no GUI control. |
 | `rules` | `None` | The board's design rules resolved in **KiCad's own order** (`design_rules.DesignRules`), which the three maps above are being migrated onto (#530). Installed engine-side by `kicad_dru.install_layer_clearances` for both fronts, from the sibling `.kicad_pro` + `.kicad_dru` (`DesignRules.from_project`) or the live board (`from_pcbnew`) — same no-flag convention as `layer_clearances`. Carries `board_min` (the board's `min_*` constraints), `classes`, per-net `memberships`, the parsed custom `rules`, and the active `fab_floor`. `floor(kind, net_id, layer, type=)` is the smallest value DRC accepts for a kind on that net/layer (fab floor applied, `None` when nothing declares one) and backs `config.size_floors(...)`; `draw_size(...)` is the size to DRAW (explicit CLI value, else resolved class/rule `opt`, clamped into `[min, max]`; `diff_pair=<pair name>` resolves a coupled-pair member, whose class track width is the class `diff_pair_width`, as KiCad's `inDiffPair` implicit rule has it). **`None` means "no rules declared" and every consumer must treat it as such** — a board with neither sibling still builds a table rather than inventing a Default class. The #498/#530 clearance caps reach `rules.min_clearance` ONLY (#900): the net classes keep the clearance the board was routed to. `rules.net_keepouts` holds the net-filtered keep-outs its `disallow` rules on named rule areas define (`net_keepouts.derive_area_keepouts`, run by `install_design_rules`; each honoured rule's `honoured` says what, and `unsupported()` stops listing it), which the engines attach to the board and stamp per bound net, and the TRACK BANS of its `disallow track` rules scoped without an area (#1527, `net_keepouts.derive_layer_bans`: `layer_ban` entries with no polygon), which the route entries honour by routing each bound net with those layers forbidden (`net_keepouts.config_for_nets`) and the stub-switch validators refuse (`forbidden_destination`). With no rule behind it, it also holds a via-only region over each copper pad of an edge-connector plug or card-edge fingers whose fingers stand at the outline, binding every net (#1116, `net_keepouts.derive_contact_fingers`: no via is drilled in a contact finger; `check_drc` grades the same regions). A scope-evaluable `disallow` rule any step does not honour (a `via` token; a track ban in a step that does not derive it) carries `router_unhonoured` and `unsupported()` lists it, while the resolver still evaluates it for check_drc |
 | `hole_rules` | `None` | The board's `.kicad_dru` `hole_clearance` rules as the route step reads them (`hole_rule_routing.RoutedHoleRules`, #1853), installed with `rules` by `design_rules.install_design_rules` on both fronts. `None` (no such rule) leaves every hole keep-out as it was. `via_value(via, layer, kind='track')` / `pad_value(pad, layer, kind='track')` give the value a hole is held at against another net's track (`kind='via'`: a new via's copper) on a layer; `config.via_hole_extra(clearance, other_via=None, pad=None)` is how far a new via's keep-out from another net's copper -- a track, or that pad or via read as the item it is -- grows past the ring-to-copper distance. `obstacle_map.stamp_hole_rule_pad_holes` holds copper off pad holes, for the base map and for the pads of the nets a step routes (the per-net cache and `add_net_pads_as_obstacles`). A generator that places off the obstacle map asks `check_drc.hole_rule_refusal(pcb_data, config.rules, segments, vias)` |
 
@@ -730,7 +747,9 @@ assert config.obstacle_clearance(some_default_net) == 0.15  # not in the map -> 
 - The map is **auto-read** from the sibling `.kicad_pro` netclasses by `route.py` /
   `route_diff.py` / the fanout and plane CLIs (and inside `batch_route` for any other
   caller). Only non-Default classes appear, so an all-Default board yields `{}`.
-  A net's classes come from `netclass_assignments`, the `netclass_patterns` globs
+  A net's classes come from `netclass_assignments`, the `netclass_patterns`
+  (matched as KiCad matches them, as an anchored regular expression or a
+  `*`/`?` wildcard, by `design_rules.netclass_pattern_matches`, #2102)
   and, on a KiCad 6 project (`net_settings` schema 0-2), its `classes[].nets`
   lists (#1304), all through `design_rules.project_class_membership`. To override
   the map, pass `--net-clearances FILE` to `route.py`, `route_diff.py`, or
@@ -899,6 +918,7 @@ assert config.pair_clearance(1, 3, kind='stack') == 0.4        # via-via: max ov
 | `max_rip_up_count` | `3` | Max blocking routes ripped up at once (progressive 1..N) |
 | `ripup_abandon_metric` | `'stranded'` | Keep-retry vs abandon rule for multipoint tap rip-ups (see [rip-up-reroute.md](rip-up-reroute.md#abandon-metrics)) |
 | `ripup_blocker_select` | `'count'` | Blocker-ordering algorithm for the rip-up ladder: `'count'`, `'near-target'`, `'bidir'`, `'mincut'`, `'cost'` (`'cost'` ranks by weighted count / (sqrt(pads) x sqrt(span)), so the cheapest net is ripped first; see [rip-up-reroute.md](rip-up-reroute.md#blocker-selection-algorithms)) |
+| `net_priorities` | `{}` | `{net_id: priority}` from `--net-priority` (`net_ordering.resolve_net_priorities`): a higher priority routes earlier (`net_ordering.order_by_priority`) and is ripped later (`blocking_analysis.rank_blockers` stable-sorts the candidates lowest priority first). Absent nets are 0 |
 | `stub_layer_swap` | `True` | Allow moving stubs to other layers to resolve conflicts (never moves an SMD pad's stub off the one layer that pad lives on — that would orphan the pad) |
 | `target_swap_crossing_penalty` | `1000.0` | Penalty for crossing assignments during target swap |
 | `crossing_layer_check` | `True` | Only count crossings between routes sharing a layer |
@@ -911,8 +931,7 @@ assert config.pair_clearance(1, 3, kind='stack') == 0.4        # via-via: max ov
 | `bus_enabled` | `False` | Detect and route bus groups together |
 | `bus_detection_radius` | `5.0` | Max endpoint spread to form a bus |
 | `bus_min_nets` | `2` | Minimum nets per bus |
-| `bus_attraction_radius` | `5.0` | Attraction radius from the neighbor's track |
-| `bus_attraction_bonus` | `5000` | Cost bonus for hugging the neighbor (cost units) |
+| `lane_free_mm` | `{}` | `{net_id: mm}`: how far a bus member's lane is free about its group's corridor, half the bus's own width (`lane_price.record_bus_lane_free`, under `bus_enabled`). A field, so a net's own-via or layer-cost copy of the config prices the lane as the run's config does. Engine-set only |
 
 ### Guide corridor and keepouts
 
@@ -1015,10 +1034,12 @@ config.track_floor(net_id, layer, fab_value) -> float
 ```
 The size floors a descent (rescue, terminal escalation) may not cross on this
 net. `rule_floors` always carries the net's own non-Default class clearance
-(KiCad grades the net at it whatever the run narrowed to), and, except under
-`--escalation fab` (which may go below them), the `.kicad_dru` / Board Setup
-minimums that bind the net (`track_width`, `via_diameter`, `via_drill`, in `fab_tiers` floor
-keys). `track_floor` is the fab floor raised to the net's `track_width` floor.
+(KiCad grades the net at it whatever the run narrowed to), and the minimums
+that bind the net (`track_width`, `via_diameter`, `via_drill`, in `fab_tiers` floor
+keys): under `--escalation fab` the `.kicad_dru` rules' only (a Board Setup
+minimum stays soft there; the via rules ride as `rule_*` keys), under `board`
+the `.kicad_dru` and Board Setup ones. `track_floor` is the fab floor raised to
+the net's `track_width` floor.
 
 ```python
 config.get_net_clearance(net_id) -> float
@@ -1158,6 +1179,19 @@ segment_blocked_spans(x1, y1, x2, y2, margin, grid_step) -> np.ndarray        # 
 The cells whose centre lies within `margin` of the true float segment (a
 capsule). The span form `(gx, gy_lo, gy_hi)` covers exactly the same cells in
 less memory and is what stamps into the obstacle map.
+
+```python
+axis_gap_cells(points, margin, grid_step, is_open) -> np.ndarray              # (N, 2)
+capsule_axis_gap_cells(x1, y1, x2, y2, margin, grid_step) -> np.ndarray       # (N, 2)
+```
+The cells at both ends of every axis step between two neighbouring cell
+centres that passes nearer one of `points` (the centres of an outline's round
+parts) than `margin` while `is_open(gx, gy)` holds for both ends. A stamp that
+reads cell centres alone is exact only at them: round copper off the grid (a
+via, a track's end, a pad's corner) can pass between two open centres. A map
+read by a search that takes an axis step on its two ends alone closes these
+too (the route step's plan does). `capsule_axis_gap_cells` is the capsule's,
+with the capsule's own predicate for "open"; on-grid copper has none.
 
 ```python
 point_in_pad_rect(x, y, pad, margin=0.0) -> bool

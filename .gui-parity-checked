@@ -1,183 +1,487 @@
-b7f01b61a7753dcc3b30c7cbf5341e7b86d528b9 2026-12-08 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
-Gate record for the FrozenDroid fork release v0.24.2+verdigris.12 (a CLI build for
-Verdigris), a hand audit of the range c3a0b713..b7f01b61: one change commit.
-It adds the environment knob KICAD_JSON_PROGRESS: with it set, the CLI prints a
-JSON_PROGRESS line each time a net's copper changes. The hooks only read the
-board. No rust_router change: the crate is the one of .7.
-(A) Flags and results data: no new flag, kwarg or results-data key. One new
-  environment knob, KICAD_JSON_PROGRESS, read only by the CLI's progress_events
-  module, which the GUI leaves off as intended: its output is for a caller that
-  reads the CLI's stdout.
+a3b3ba783a3bba578172e1dbccd114eb0509604e 2026-12-24 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Gate record for the FrozenDroid fork release v0.24.19+verdigris.1 (a CLI build for
+Verdigris), a hand audit of the range a4e034e0..a3b3ba78: the merge of upstream
+v0.24.19, whose own audit is the record below, and the fork's changes on top of
+it. No kicad_routing_plugin change of the fork. The crate is upstream's with the
+fork's diagonal cost, so the binaries are built new.
+(A) Flags and results data: no new flag, kwarg or results-data key of the fork;
+  --guide-plan-skip has help text now. Three new environment
+  knobs, which both fronts read: KICAD_POUR_BARRIER_BLOCK, which the bus step
+  sets for its own route.py calls (awx_settings.ROUTER_ENV), also when the GUI
+  starts it; KICAD_POWER_TRUNK_FIRST and KICAD_RESCUE_FAR_TRIES, whose defaults
+  are upstream's behaviour.
 (B) GATES: tests/gui_parity test_engine_kwarg_parity and
   test_manifest_plan_parity pass with the range.
 
-fa6e85642ed571e2b326e06a11c767b7b47a4c5a 2026-12-06 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
-Gate record for the FrozenDroid fork release v0.24.2+verdigris.11 (a CLI build for
-Verdigris), a hand audit of the range 467052c4..fa6e8564: one change commit.
-It adds --feed-pad REF PAD: under --branch-necks, no tap edge or rescue gap to
-such a pad routes as a branch. No rust_router change: the .7 binaries are reused.
-(A) Flags and results data: one new CLI flag, --feed-pad, and its batch_route
-  kwarg feed_pads, both exempted in test_engine_kwarg_parity and
-  test_manifest_plan_parity as used only with --branch-necks, which the GUI
-  leaves off. No new results-data key or environment knob.
-(B) GATES: tests/gui_parity test_engine_kwarg_parity and
-  test_manifest_plan_parity pass with the range.
+8217adfb410b8a710699207dc53ad5aa0f4c5b58 2026-12-20 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Follow-up through 8217adfb4: b1d8a286b..HEAD adds two KiCad 11 commits (#2245): the
+gui_parity gates' no-KiCad-Python SKIP exits 77 instead of 0 (tests only), and
+kicad_exact_fill's no_kicad_python reason text names KiCad 11 -- shared engine
+text, read the same way by the CLI and the GUI. No parameter, flag, results key
+or default changed, so nothing to thread through kicad_routing_plugin/.
 
-1ee2f35f0e15650951a312808a5c4f5bbe7eac33 2026-12-06 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
-Gate record for the FrozenDroid fork release v0.24.2+verdigris.10 (a CLI build for
-Verdigris), a hand audit of the range 88f60787..1ee2f35f: one change commit.
-It keeps later routes of a --branch-necks net off its branches: the rescue drops
-seeds on a branch, a tap or rescue route that crosses a branch fails, a phase-3
-retry counts the branches of the earlier pass, and removed or dropped copper
-leaves the branch registry. No rust_router change: the .7 binaries are reused.
-(A) Flags and results data: no new flag, kwarg, results-data key or
-  environment knob.
-(B) GATES: tests/gui_parity test_engine_kwarg_parity and
-  test_manifest_plan_parity pass with the range.
+Audit of 5cbbb0015..9416327d7, the v0.24.19 release candidate (origin/main
+9aac81066 + the merges of #2247, #2246, #2248; 258 commits, 168 non-merge),
+and the three fixes it made, to b1d8a286b. macOS, KiCad 10.0.6. Most of the
+range is the bus step (awx/, opt-in, BUS_STEP False), which the GUI reaches
+only as CLI children (Bus tab, Autoroute tab, the lattice child); no awx/ flag
+was added, removed or re-defaulted.
+(A) Flags: route.py --class-track-widths (Route tab box class_track_widths;
+  BOOL_FLAGS; reset False; settings) and --net-priority (Advanced tab Net
+  Priority text, validated with net_ordering.parse_net_priorities before
+  routing as Keep-away is; LIST_FLAGS, space-joined; reset ''; settings);
+  autoroute.py --net-priority (Autoroute tab field -> cli_args, get/set
+  _config, defaults; autoroute is refused by manifest_to_plan); route_planes
+  --thermal-pad-min (Planes tab SpinCtrlDouble thermal_pad_min from
+  PARAM_RANGES; FLAG_PARAMS; reset; settings planes_thermal_pad_min).
+  route_diff --preserve-passing is CLI-only ON PURPOSE (below). route_movie
+  --sound/--voice, judge_seeds --watch-length-groups/--length-groups and the
+  new trial_pair_series.py, trial_power_crossing.py, check_reachability.py
+  are placement/movie tools, refused or no-ops in manifest_to_plan. No
+  default changed (test_cli_defaults_parity: 98 checked, 0 disagree).
+(B) Engine params: batch_route class_track_widths, net_priority (->
+  GridRouteConfig.net_priorities, net_ordering.resolve_net_priorities; read
+  by order_by_priority and rank_blockers); create_plane thermal_pad_min;
+  compute_targets override_floor (#2244): every live writer passes
+  live_min_clearance(board) (Route, Differential and Planes tabs,
+  apply_fix_to_board for the Fanout tab and ai_plan's plan end, and
+  update_live_drc_floors), fix_project_for_output the input
+  project's rules.min_clearance. batch_route_diff_pairs, generate_bga_fanout
+  and generate_qfn_fanout keep their signatures: the custom-rule holds
+  (hold_fanout_nets, custom_track_min, part_region_floors), the AC re-match
+  (ac_rematch.retry_chain, which edits the results both fronts apply) and the
+  oracle's own rules install (oracle_custom_rules; the GUI passes the live
+  board's file as project_from) run inside the engines. Internal only:
+  honour_areas, plane_join_widths rule_w, prune_pour_redundant_tracks
+  channel_margin, trim_net_stub_debris swap_segments, impedance mask_t/
+  mask_er.
+(C) Post-passes: route.py's new end-of-run passes (the plan gives way, the
+  held_open rows, the forced-contact disclosure, area width shortfalls, the
+  finalize-laid snapshots that spare the plane finalize's copper from the
+  pour prune) run inside batch_route, each with its return_results branch
+  on the write model. The one new CLI main() pass is route_diff's
+  --preserve-passing (pair_retry.stage_retry / retry.finish).
+  test_cli_postpass_coverage: 24 registered, 43 in CLI use, 8 CLI-only, 0
+  failures.
+(D) Results data: batch_route adds forced_contacts and area_width_shortfalls
+  to results_data and design_rules.held_open to its summary, each printed by
+  the engine on both fronts (forced_contacts in JSON_SUMMARY_MIN on the
+  CLI). route_diff adds the same shortfalls and held_open, and ac_coupled
+  rows after_match / rematch / pads (the AC chain record carries pads,
+  noted by the engine, persisted by both fronts). qfn_fanout's JSON
+  off_grid_ends now comes from the lattice too (CLI, report only).
+(E) Parse paths: BoardInfo.solder_masks (both paths; on KiCad 10.0.6 the
+  SWIG stackup list is not exposed and both read the file text: identical on
+  five in-repo boards; compare_pcb_data compares it since #2163) and
+  PCBData.copper_groups (both from the file text; test_copper_groups_pcbnew
+  _parity PASS).
+(F) Gaps FIXED (one commit each, each with a test that fails without it):
+  619c1d553: pcbnew_graphic_copper (the live build and the GUI's pre-step
+    re-sync) gave a part's copper pieces no uuid, so check_drc.
+    _graphic_shape_key -- which the router's own-pad lift reads since the
+    two-net shape rule and the forced pad windows -- made every edge of a
+    polygon its own shape on the GUI only: a polygon between two pads of two
+    nets was lifted edge by edge for each net on the GUI and for neither on
+    the CLI. tests/test_graphic_shape_uuid_pcbnew.py 4/10 -> 10/10; four
+    in-repo boards with part copper: uuids and lift equal on both paths.
+  a62247813: area_clearance.part_region_floors cached its answer per (board,
+    part, layers, sizes); the GUI moves a part in its one PCBData in place,
+    so a part fanned out, moved and fanned out again on the Fanout tab read
+    the floors of where it had stood, and a .kicad_dru edited between runs
+    was not read. The key carries the part's pose and the rules file's mtime
+    and size. tests/test_part_region_floors_fresh.py 2/4 -> 4/4.
+  b1d8a286b: forced_pad_windows' memo on the PCBData (holding the pieces it
+    lifts) was not in LIVE_COPPER_MEMOS, so after resync_live_copper the
+    GUI's second step lifted pieces no longer on the board and a covered pad
+    was sealed on the GUI only. Added (via_span's set-aside and the in-run
+    cap move, which drop the same list, now drop it too).
+    tests/test_forced_windows_resync_pcbnew.py 2/4 -> 4/4.
+(G) CLI-only on purpose / known, not fixed:
+  - route_diff --preserve-passing: a CLI file workflow (stages a
+    --force-reroute in separate files, keeps the input on a lost pass, a new
+    open, a DRC or reference-plane regression); refused by manifest_to_plan
+    (TOOL_REFUSED_FLAGS). Its main()-only pass is outside
+    test_cli_postpass_coverage's discovery (pair_retry is not a
+    POSTPASS_MODULES module) and is board-SELECTING, so it fits neither of
+    that gate's lists as written; recommend a one-line entry there if the
+    gate grows a "file workflow" class.
+  - compare_pcb_data does not compare a graphic piece's uuid; adding it would
+    make every pcbnew parse gate guard the shape identity behind F1
+    (recommended after the release, not in it: it grades every existing gate
+    on a new field).
+  - On the live path copper_groups and courtyard outlines are read from the
+    saved file (a courtyard follows the live pose): a group or a side change
+    made in the session and not saved is not seen. oracle_custom_rules reads
+    the saved project beside the live board, so under --escalation board an
+    unsaved in-session floor change is not seen by the oracle's descents.
+    Both low.
+  - Still open from 2026-12-13: power_paths.pads_without_current's cache.
+(H) Gates (this machine): test_manifest_plan_parity PASS (9189 flag-checks,
+  540 manifests, 0 mismatches), test_cli_postpass_coverage PASS,
+  test_cli_defaults_parity PASS, test_copper_groups_pcbnew_parity PASS; the
+  three new tests above; test_908_bridging_shape 31/31,
+  test_1952_drawn_width_graphic, test_dru_region_qfn_lattice,
+  test_dru_region_bus_sizes, test_2078_incremental_rescue_maps,
+  test_1842_via_span_fanout, test_666_cap_move_recheck,
+  test_via_span_consumers PASS. The full run_gui_parity.py sweep was run on
+  another machine on 9416327d7 (before these fixes), not here.
 
-5733c7cac05941c18039bf126b2c8c6a6baee9f7 2026-12-06 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
-Gate record for the FrozenDroid fork release v0.24.2+verdigris.9 (a CLI build for
-Verdigris), a hand audit of the range 5be91a75..5733c7ca: one change commit.
-It adds --branch-necks: under --escalation off a tap edge, or a rescue gap, to
-a pad that no other pad of the net joins may run at the neck width beyond the
-pad entry and keeps the net's width where it fits; later edges and gaps of the
-net do not start on that branch. The static box-in verdict gives the clearance
-its map was stamped at. No rust_router change: the .7 binaries are reused.
-(A) Flags and results data: one new CLI flag, --branch-necks, and its
-  batch_route kwarg branch_necks, both exempted in test_engine_kwarg_parity and
-  test_manifest_plan_parity as an opt-in with no GUI control (the GUI routes
-  with it off). No new results-data key or environment knob.
-(B) GATES: tests/gui_parity test_engine_kwarg_parity and
-  test_manifest_plan_parity pass with the range.
+---- previous audit ----
+5cbbb00150f44ea3709f2e3f56b3755643df4713 2026-12-14 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Audit of cb6face40..5cbbb0015: origin/main through 4b1aeb931 (the QFN lattice
+merges, the bus step's stub berths, the lattice's .kicad_dru rules) and the
+gui-progress branch (edf7c001c..5cbbb0015): GUI progress feedback for every
+long GUI process, and no App Nap while one runs. macOS, KiCad 10.0.6.
+(A) Flags: none added, removed or re-defaulted. A new env knob,
+  KICAD_PROGRESS_LINES (display only, env_knobs._NOT_REPLAYED_NAMES so a
+  redo manifest never carries it): the routing CLIs (route, route_diff,
+  route_planes, bga_fanout, qfn_fanout, place_fanout_clearance,
+  awx/qfn_lattice.py) print their engine's progress as KRT_PROGRESS lines;
+  the Autorouter tab and the Fanout tab's lattice child set it and read them.
+(B) Engine params: lay_part / QfnLanes / QfnArray gain progress=None (the
+  lattice's ticks); lattice_method's _ladder / _first_lay / _group_fanout /
+  _stub_no_way gain prog (a progress_stages.Stages). The public engines keep
+  their signatures; every CLI main now passes progress_callback (None unless
+  the knob is on). The BGA and QFN stub engines wrap their callback in
+  progress_stages.loops (one rising fraction across their passes) on both
+  fronts.
+(C) Post-passes: none.
+(D) Results data: none. Progress reports change no copper: the q32/q64/
+  q64-pairs/q76 QFN benches lay identical tracks and vias with and without a
+  callback, and qfn_fanout.py's board is identical with the knob on and off.
+(E) GUI: gui_utils.progress_view is the one formatter (route, diff, planes,
+  fanout); the Fanout tab's bar follows every counted report (it pulsed once
+  before); tick_stage_clock shows how long a worker's status line has stood
+  after 2 s; app_nap holds an NSActivityUserInitiated activity while any
+  long job runs (route, diff, planes, fanout and its cap pass, labels,
+  autorouter, bus, placement, the AI plan) and for headless runs
+  (headless_plan, wx_pump). No control added or removed (settings unchanged).
+(F) Gates: run_gui_parity.py 100/101 on c502d2b5d (21 min, none skipped);
+  the one failure, test_wx_log_no_modal (headless_plan held the App Nap
+  activity between wx.App and its log target), fixed in 5cbbb0015 and
+  passing, with test_fix_drc_preference_plan, test_plan_refused_step_stops
+  and test_1698_plan_clearance_parity_gui re-run on it (PASS).
+  test_gui_engine_parity PARITY; test_manifest_plan_parity,
+  test_cli_postpass_coverage, test_settings_roundtrip PASS.
+  Extended: test_qfn_lattice_method_gui (arm 6: the real Fanout tab's status
+  line and bar while the lattice lays), test_qfn_lattice_tab_gui (progress
+  arm: the child's lines move status and bar, none in the Log),
+  test_autoroute_tab_gui (progress arm: a step's engine progress in its row,
+  the status line and the bar inside the step). Modal suite on 5b5fb75b8
+  (5cbbb0015 less its one-line reorder in headless_plan) 1731 passed, 0
+  failed (+46 self-skipped).
 
-7e32243a856ba598bd96abcd351e562d96b2c5f9 2026-12-06 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
-Gate record for the FrozenDroid fork release v0.24.2+verdigris.8 (a CLI build for
-Verdigris), a hand audit of the range 24233a34..7e32243a: three change commits,
-their merges and the .7 release commit. 00b42ace changes
-py_router/single_ended_routing.py: an orphan fallback search that repeats the
-previous pass's failed search is skipped. 5f578ed2 and 7e32243a add the
-KICAD_CANCEL_FILE environment knob: the CLI passes a cancel_check and a
-progress_callback to batch_route when it is set, the plane finalize's
-repair_planes calls get cancel_check, and the plane-cut and guide-plan retries
-are skipped, or their child stopped, once the file exists. No rust_router change: the .7 binaries are reused.
-(A) Flags and results data: one new environment knob, KICAD_CANCEL_FILE, read
-  by the CLI only (the GUI passes its own cancel_check). No new CLI flag,
-  batch_route kwarg or results-data key.
-(B) GATES: tests/gui_parity test_engine_kwarg_parity and
-  test_manifest_plan_parity pass with the range.
+---- previous audit ----
+cb6face40c4f35b61a32bd7b7b59386d93d89fdc 2026-12-13 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Audit of 92bfbe76e..cb6face40: local main since v0.24.18 (aef23fcfc: #1394
+rip-ladder naming, the pour-redundant prune, power branches, power-widths F2
+power trunks first and F5 no track beside its own pour) and the QFN lattice
+branch qfn-lattice-switch (the lattice fan-out, qfn_fanout --method, the
+round-2 fixes) through 133ba7acf, which makes --method auto the default, and
+cb6face40, its gates (174 commits before the flip, merges included). macOS,
+KiCad 10.0.6.
+(A) Flags: qfn_fanout.py adds --method auto|stubs|lattice, default None:
+  the engine resolves an omitted one (lattice_method.resolve_method: the
+  KICAD_QFN_METHOD knob, else DEFAULT_METHOD, the one source -- 'auto' from
+  133ba7acf, 'stubs' before). manifest_to_plan carries an explicit one as
+  qfn_method and an omitted one as nothing; no Fanout-tab control reads it
+  (QFN_KNOWN_GAPS) and the tab passes config.get('qfn_method'), always None,
+  so both fronts take the engine's default (pinned by
+  tests/test_qfn_fanout_auto_method.py, section 5: engine, argparse, the
+  GUI call, manifest_to_plan). awx/qfn_lattice.py (flags unchanged) is
+  reached by the QFN panel's "Lattice fanout (experimental)" box, off by
+  default: a child on a snapshot with the CLI's command line
+  (qfn_lattice_run.build_argv); manifest_to_plan maps it to a fanout step
+  with qfn_lattice (--rounds and --grid refused); ai_plan sets the box from
+  the step, reset_params_to_defaults resets its controls,
+  settings_persistence keeps them (fanout_qfn_lattice). New CLIs
+  board_frame.py and awx/served_pairs.py are refused by name and run inside
+  CLIs the GUI runs as children. The new env knobs (KICAD_FINGER_EXITS,
+  KICAD_QFN_METHOD, KICAD_PLAN_BOXED_ONLY) are read by the engine or by a
+  child CLI. No other flag added, removed or re-defaulted.
+(B) Engine params: generate_qfn_fanout gains method (a dispatcher; the old
+  body is stub_fanout): the CLI passes args.method, the GUI None. Internal
+  only: power_width_report branch_ids, compute_component_mst_edges deferred
+  / passive, prune_pour_redundant_tracks. FanoutTab gains get_lattice_sizes
+  / get_awx_python; result_apply.plan_apply gains declare_classes (only the
+  lattice Apply asks). batch_route, batch_route_diff_pairs, create_plane,
+  generate_bga_fanout and GridRouteConfig keep their signatures.
+  FIXED in 133ba7acf: lattice_method.LAST_RUNGS (the rung classes a lattice
+  kept, which the Fanout tab declares after each QFN run) was never emptied
+  between runs, so in KiCad's process a later fanout declared an earlier
+  part's lattice_rung classes again; the CLI runs one part a process.
+  generate_qfn_fanout now empties LAST_RUNGS and LAST_IGNORED as it starts
+  (test_qfn_fanout_auto_method.py section 6 fails before).
+(C) Post-passes: qfn_fanout's main adds written_sizes before
+  fanout_fix_kwargs (the tab's writeback calls it), persist_qfn_lattice_parts
+  (gui_utils.persist_live_tool_records per step, ai_plan at plan end) and
+  declare_rung_classes (result_apply.declare_lattice_rungs_live), both
+  registered in test_cli_postpass_coverage. The pour-redundant prune and the
+  power-branch measurement run inside batch_route on both fronts.
+  route_bus's pair teeth run in the CLI the Bus tab runs.
+(D) Results data: qfn_fanout's JSON summary adds fanout_method,
+  fanout_paths, lattice_ignored, lattice_rung_classes (CLI only; the engine
+  prints each part's QFN_FANOUT_PATH line on both fronts). power_widths rows
+  add branch_mm, printed by batch_route on both. route_bus's summary adds
+  pair_teeth / pair_teeth_left (autoroute.bus_handoff reads them). Records:
+  qfn_lattice_parts is noted by the engine and persisted by both fronts;
+  power_roles / net_current_ma are written by the analyze-power-nets skill
+  and read by the route engine on both fronts. Known, not fixed (low):
+  power_paths.pads_without_current caches its answer on the PCBData, keyed
+  without the power_roles record, so a GUI dialog that keeps its PCBData
+  across steps may not see a power analysis recorded meanwhile.
+(E) Gates: run_gui_parity.py 99/100 on 133ba7acf + the gate changes of
+  cb6face40 but test_1834's (27 min, none skipped); the one failure,
+  test_1834_fanout_stub_rerun_gui (the default laid the lattice on its
+  four-layer board, so its stub re-run found the part already laid), fixed
+  in cb6face40 and passing. Then --filter 1834_fanout qfn_lattice_method
+  fanout_rotated fanout_threaded qfn_lattice_tab 5/5 on cb6face40: the new
+  test_qfn_lattice_method_gui (the default on both fronts: the tab passes no
+  method; on a four-layer QFN-64 bench both lay the lattice, every lane out,
+  identical tracks, vias and failed nets) PASS in 11 s. Before the pin,
+  test_fanout_rotated_gui ran the lattice on haasoscope U2 for about 18 min a
+  front in KiCad's python and graded an empty GUI leg (6/10); pinned to the
+  stub fanout it is 12/12. test_manifest_plan_parity PASS (9189 flag-checks
+  across 540 manifests, 0 mismatches); test_cli_postpass_coverage PASS (24
+  registered, 43 in active CLI use, 8 CLI-only, 0 failures);
+  test_settings_roundtrip clean; test_gui_engine_parity PARITY, copper sets
+  identical. Modal suite on 133ba7acf 1727 passed, 0 failed (+46
+  self-skipped).
 
-24233a346632b55f896c6fea602b482220bd5b17 2026-12-05 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
-Gate record for the FrozenDroid fork release v0.24.2+verdigris.7 (a CLI build for
-Verdigris), a hand audit of the range c732bf68..24233a34: two change commits
-and their merges. 424ff28e changes rust_router/ only: a map clone shares its
-obstacle counts with its source (crate 0.25.1). b3663cb2 changes
-py_router/plane_fragility.py: a plane's fragility rows are refreshed only in
-the window that changed, and discs are carved with array operations; only
-private helpers change signature. Routing results are unchanged.
-(A) Flags and results data: no new CLI flag, batch_route kwarg, results-data
-  key or environment knob. plane_fragility.py is engine code that both
-  fronts call through batch_route.
-(B) GATES: tests/gui_parity test_engine_kwarg_parity and
-  test_manifest_plan_parity pass with the range.
+---- previous audit ----
+92bfbe76e621f25c89904974773ee9cdd9eb7079 2026-12-09 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Audit of d1783bc74..92bfbe76e: the 1208-1209 rounds for v0.24.18 (51
+commits in d1783bc74..205905207, 22 first-parent, merges included; plus the
+fix below) -- the reverts of the 1207 earlier-step nets, fan vias, QFN via
+tips and Phase 3 re-span; the bus step, its Bus tab and the opt-in route-step
+plan (plan_together) from the bus branch; the awx QFN lattice (opt-in);
+#2135 parser flat scans; #2136 dead tail in its net's own fill; #2137 rescue
+far window / gap exchange / rejoin, pour split check, cut pour pieces
+repaired by moving this run's routes; #2139 BLAS threads 1, tap memo 16, Rust
+A* hot loop (crate 0.24.18); #2145 autoroute's bus step 2a behind
+--bus-step; #2146 the bus step's keep rule, --board-rules keeps net classes;
+#2148 ball-lattice keep-outs; #2149 bus ends on the lattice by default.
+macOS, KiCad 10.0.6.
+(A) Flags: autoroute.py adds --bus-step / --no-bus-step (default
+  routing_defaults.BUS_STEP, off): the Autorouter tab's "Bus step,
+  experimental" box reads the same constant, is in get_config / set_config /
+  reset_to_defaults (saved under autoroute_options) and passes the flag only
+  where it differs from that default; --keep-placement also skips the bus
+  step, in the CLI the tab runs. awx/route_bus.py is a new chain tool, run by
+  the Bus tab as a child on a snapshot: its 16 routing flags reach the tab's
+  BusOptionsPanel (rounds, feedback_rounds, k, inproc, pack, round_edits,
+  fanout_track_width with its box; BUS_ROUNDS / BUS_FEEDBACK_ROUNDS read
+  from routing_defaults by both) or the shared size boxes (_bus_sizes: Min
+  Clearance as --clearance, or --clearance-ceiling with the ceiling box;
+  Escalation); manifest_to_plan maps it to a `bus` step (TOOL_FLAG_PARAMS,
+  BOOL_FLAGS --inproc / --pack, --bus as the step's `buses`), ai_plan runs
+  that step through the Bus tab, reset_params_to_defaults resets the tab's
+  options and settings_persistence saves them (bus_options). --json-out,
+  --find, --src, --dest and --bus-step are CLI-only (BUS_CLI_ONLY).
+  place_fanout_clearance.py adds --near REF.. (repair_fanout_clearance
+  near_refs): CLI-only on purpose, as --lock is -- only route_bus's own cap
+  pass and autoroute's decap step after a kept bus step pass it, and the GUI
+  reaches both through those CLIs (Bus tab, Autorouter tab); the plan
+  skill's cap step and ai_plan's optimize_caps never take it, so the Fanout
+  tab's default () is the CLI's. No other flag added or removed; no default
+  changed on either front.
+(B) Engine params: batch_route loses operator_rip_nets / step_scope_nets
+  (the earlier_nets revert; neither front passed them); GridRouteConfig
+  loses fan_via_* (the fan_vias revert) and gains island_first (set by the
+  net rescue only); build_base_obstacle_map gains via_exact (the plan's),
+  make_local_window half_y, repair_fanout_clearance near_refs (default ()),
+  rip_up_net loses note_preexisting -- engine-internal, or the default on
+  both fronts. create_plane, the fanout entry points, _repair_planes_all and
+  batch_route_diff_pairs keep their signatures (the exact_only escape hint
+  is awx's). The new env knobs (KICAD_PLAN_TOGETHER and its PLAN_* hooks,
+  KICAD_RESCUE_TRIES_BY_PARTS, KICAD_AUTOROUTE_LATER_RIP / _ITERATIONS,
+  KRT_NO_PCBNEW, the BLAS thread defaults) are read by the engine or by the
+  CLI the GUI runs as a child, so they act alike on both fronts.
+  FIXED in 92bfbe76e: plan_together.KEPT (the nets the run's plan routed,
+  dropped from every lap's rip candidates) is process-wide and was never
+  emptied: a CLI step starts with it empty, the GUI's next run in KiCad's
+  process inherited the last run's names. A top-level batch_route now
+  empties it as it starts (tests/test_plan_kept_per_run.py fails on
+  205905207).
+(C) Post-passes: none added to a CLI main (test_cli_postpass_coverage). The
+  cut-pour exchange (pour_cut_exchange) runs in batch_route's finalize on
+  both fronts; on the GUI the copper it takes and lays goes back through
+  _merge_staged_oracle_copper, as the oracle leg's does. The dead-tail
+  sweep's own-fill join is in sweep_dangling_via_branches, which the late
+  sweep runs on both fronts; the smoothing's pour split check reads the
+  live board's fill on the GUI and a refill of the file on the CLI
+  (pour_guard.fill_islands). The plan's taps and kept parts ride the swap
+  channels both writers emit.
+(D) Results data: the JSON summary drops earlier_nets (revert) and adds
+  pour_cut_exchange; cleanup counts add smoothed_pour_kept; the blocking
+  analysis adds run_tracks (printed in both fronts' logs). Disclosure only;
+  no GUI summary reads them. The AUTOROUTE_ events add the plan's `bus`, the
+  `bus` / `planes` decisions and a step's `events` file: the Autorouter tab
+  prints the plan line, files each decision on its planned row and follows
+  the bus step's progress file. The parser changes (#2135 flat-shape and
+  zone scans, the copper-layer prefilter, the parse-cache lock) give the
+  same PCBData, so build_pcb_data_from_board needs no mirror.
+(E) Gates: run_gui_parity.py on 205905207 98/99, the one failure
+  (test_bus_tab_gui) fixed in a1704b5b5 and passing. On 92bfbe76e:
+  test_manifest_plan_parity PASS (9189 flag-checks across 540 manifests, 0
+  mismatches; route_bus.py 21 flags, 5 cli-only, 16 reached);
+  test_cli_postpass_coverage PASS (22 registered, 41 in active CLI use, 8
+  CLI-only acknowledged, 0 failures); test_plan_kept_per_run, the
+  plan_together tests and test_subrun_no_rip_candidates PASS.
 
-c732bf680411551730e0799094bb4f269e7b7da7 2026-12-04 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
-Gate record for the FrozenDroid fork release v0.24.2+verdigris.6 (a CLI build for
-Verdigris), a hand audit of the range 5daaffc0..c732bf68: two commits.
-Under --escalation off, 30f160f9 searches a multipoint net at its own class
-via and that via's legality rung instead of at the run's via, and c732bf68
-keeps that rung when the per-net via config is derived a second time (a
-Phase 1 retry). This release also carries the pour fix of the entry below.
-(A) Flags and results data: no new CLI flag, batch_route kwarg or results-data
-  key. The change sits in route_multipoint_main and route_multipoint_taps,
-  which batch_route calls for both fronts, and it reads the escalation
-  policy that the GUI's escalation control also sets.
-(B) GATES: tests/gui_parity test_engine_kwarg_parity and
-  test_manifest_plan_parity pass with the range.
+---- previous audit ----
+d1783bc748ac8f529e180c21640cba399593b06d 2026-12-07 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Audit of 73dec8787..d1783bc74: the 1207 round (53 commits, merges included) --
+route groups for pairwise .kicad_dru rules, fill models on huge zones with an
+exact incremental update, the Phase 3 GND re-span, earlier-step nets kept
+connected, the QFN flat fan with per-net fan vias, --defer-audits, and the
+exact speedups (finalize, pour-launch weld, fill-model reuse, foreign-copper
+row grid, tail, blocker hint, fragility). macOS, KiCad 10.0.6.
+(A) Flags: route.py adds --defer-audits (argparse -> batch_route kwarg ->
+  swig_gui `defer_audits` checkbox named after the param, config dict, engine
+  call, reset_params_to_defaults; not saved with the dialog settings, on
+  purpose -- it is a chain-position flag; manifest_to_plan BOOL_FLAGS).
+  list_nets.py adds --route-groups (analysis only; autoroute reads the same
+  list_nets.route_group_steps). No default changed on either front; the QFN
+  flat fan and fan vias are engine behaviour with no knob, so both fronts
+  get them through generate_qfn_fanout / batch_route.
+(B) Engine params: batch_route gains defer_audits (both fronts),
+  operator_rip_nets and step_scope_nets (set only by the engine's own
+  reconciliation sub-runs; neither front passes them). The re-grade and the
+  route summary gain owed/deferred arguments, internal to batch_route.
+(C) Post-passes: none added to a CLI main (test_cli_postpass_coverage). The
+  deferred-audits record is saved at the three GUI apply points (ai_plan,
+  gui_utils.persist_live_tool_records, the dialog's apply) through
+  protected_nets.persist_deferred_audits, as the CLI's writer saves it.
+(D) Results data: JSON summary adds earlier_nets, deferred_audits /
+  deferred_audits_run / still_owed, regrade.deferred; the GUI summary prints
+  the deferred note from results_data. cleanup_disconnected lists are sorted.
+(E) Gates: run_gui_parity.py 97/97 PASS on d1783bc74 (25 min, none
+  skipped); test_manifest_plan_parity, test_cli_postpass_coverage PASS;
+  settings round trip PASS. Modal suite 1540/1541 (test_1592 rule count,
+  fixed test-only in the next commit).
 
-5daaffc00f6d0f820f07e7002c5f620bd2d32d5f 2026-12-04 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
-Gate record for the FrozenDroid fork release v0.24.2+verdigris.6 (a CLI build for
-Verdigris), a hand audit of the range 67ae32f2..5daaffc0: six commits.
-The sixth rewords comments and docs only. The other five change the #1260
-pour guard: a fill island of an out-of-scope zone net is now priced per cell
-(KICAD_POUR_BARRIER_COST) instead of blocked, and the cost is added on top of
-plane fragility.
-(A) Flags and results data: no new CLI flag, batch_route kwarg or results-data
-  key. KICAD_POUR_BARRIER_COST is an environment knob, read by both fronts.
-  The new register_barrier_costs call sits inside batch_route, which the GUI
-  also calls, so both fronts price the same pours.
-(B) GATES: tests/gui_parity test_engine_kwarg_parity and
-  test_manifest_plan_parity pass with the range.
+---- previous audit ----
+0eff32def242ba4fef6d040dd584a4a643dcee46 2026-12-06 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Audit of 52c01eaf0..0eff32def: the work since v0.24.4 -- #2120 fill model /
+exact fill, #2122 plane-repair tap transaction and #666 recheck, #2123,
+#2124, #2125 net names, #2126 MST in Rust, #2129, #2130 lane price
+(grid_router 0.24.5) with their review fixes (58 commits, merges
+included), macOS, KiCad 10.0.6.
+(A) Flags: route.py / route_diff.py drop --bus-attraction-radius/-bonus;
+  none added, no default changed. The GUI drops both Advanced controls,
+  their reset_params rows, settings keys and the Differential tab's
+  kwargs. No FLAG_PARAMS row and no recorded manifest carries them; an old
+  settings dict restores clean (keys read one by one, the re-save drops
+  them).
+(B) Engine params: batch_route / batch_route_diff_pairs /
+  get_common_config_kwargs lose bus_attraction_*. GridRouteConfig gains
+  lane_free_mm, computed by the engine, with no flag or control by design.
+  rip_preexisting defaults off without a final reconcile; neither front
+  passes final_reconcile. create_plane, _repair_planes_all, the fanout
+  entry points and repair_fanout_clearance keep their signatures.
+(C) Post-passes: none added to a CLI main. The tap transaction is in
+  _repair_planes_all; the #666 recheck runs at both appliers (CLI file
+  write and the GUI's in-run moves before apply_cap_moves_to_live_board);
+  the take-up runs in the chain the Autorouter tab launches.
+(D) Results data: repair_fanout_clearance adds 'held'. Neither front's
+  summary reads it; the engine's HELD line reaches the Fanout tab's log,
+  and a held part still grazing is in 'unresolved' on both fronts. Zone
+  priority, island removal and holes are on both parse paths.
+(E) #2125: both fronts select through named_net; ai_plan picks pairs with
+  net_queries.diff_pairs_selected (route_diff's own selection). The
+  namesake notice is CLI-only (disclosure). KICAD_FORCE_COLOR is not
+  replayed.
+  FIXED in 0eff32def: autoroute's take-up decision was emitted under its
+  step's tag (diffpairs_uncoupled), which no Autorouter-tab row carries,
+  so the tab dropped it -- it is now the pair row's decision; ai_plan's
+  plane-net exclusion reads board_net_names (pad-only names too).
+GATES: tests/gui_parity/run_gui_parity.py on e0afd7c2c (the merged tree but
+test-only commits), 97 passed, 0 failed, 0 declared SKIP. On 0eff32def
+test_autoroute_tab_gui, test_manifest_plan_parity and
+test_cli_postpass_coverage pass. Modal suite on 3a0e7d890 1509 passed / 0
+failed (+44 self-skipped), 50/50 shards.
 
-0a6feba17f667596c1683bb859208e32440ef36f 2026-12-01 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
-Gate record for the FrozenDroid fork release v0.24.2+verdigris.5 (a CLI build for
-Verdigris), a hand audit of the range 1937b9ec..0a6feba1: one commit.
-0a6feba1 adds --centre-ends, a last end-of-run pass that lays a connector from a
-track end to the centre of the pad or via it reaches.
-(A) Flags and results data: --centre-ends is a new opt-in CLI flag with no GUI
-  control; the GUI routes with it off. Both parity gates list it as CLI-only.
-  Its connectors go into results data as new_segments with cleanup
-  'centre_ends'; no new key.
-(B) GATES: tests/gui_parity test_engine_kwarg_parity and
-  test_manifest_plan_parity pass with the commit.
+52c01eaf0b7fdb76f8f7195b54f212c3f2c6fde7 2026-12-06 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Audit of 364a2466d..52c01eaf0: the work since v0.24.3 -- #2113's one
+via-pair rule, the tee-tail cleanup, #2116/#2117, autoroute's grid
+alignment and kept pours, the QFN fan-angle cap, the copper-art perf series
+(grid_router 0.24.4's wide-track box test) and the pin-field package fix
+(30 commits, merges included), macOS, KiCad 10.0.6.
+(A) Flags: none added or removed, no default changed; no dialog control,
+  settings key, reset_params or manifest_to_plan mapping changes.
+  batch_route, batch_route_diff_pairs, create_plane, the fanout entry
+  points and _repair_planes_all unchanged. enforce_fab_floors gains
+  via_explicit (both --via-size and --via-drill), passed by all six mains;
+  the GUI's _effective_via_size calls the same fab_tiers.resolve_via_pair
+  (explicit = both via override boxes, board ring = _board_via_ring), so
+  a class via pinned at the fab floor holds the declared ring on both
+  fronts (gate test_via_pair_parity_gui.py, every tab's config).
+  autoroute.py's align step (place_pose), kept pours and grid decision run
+  in the CLI the Autorouter tab launches; the tab counts pose moves.
+(B) Post-passes and results data: the tee-tail trim is inside
+  _late_dangling_via_sweep1166, whose GUI leg adds a 'tee_tail_trim'
+  result and strips the replaced segment. net_connectivity_map(reuse=) is
+  passed on both legs. The new PCBData memos (_foreign_seg_arr_fixed/_pin,
+  _foreign_art_cols_cache) are in LIVE_COPPER_MEMOS; the rest are identity-
+  or value-keyed, and the in-place layer-rewrite count is noted inside the
+  shared stub layer switch. The QFN fan-angle cap is in the engine;
+  off_grid_ends is read by autoroute only. detect_package_type reads
+  footprint_name, pad_type and drill, filled alike on both parse paths, and
+  the BGA zones are set up inside batch_route.
+  FIXED in 52c01eaf0: the GUI drew a via the shared rule grew to hold its
+  ring without a word, where the CLI guard warns -- both now say
+  fab_tiers.via_ring_pin_warning's line (test_resolve_via_pair check 5,
+  whose GUI half fails on d8f43877b); autoroute's grid decision was emitted
+  under a tag no Autorouter-tab row carries, so the tab dropped it -- it is
+  now the route row's decision. The chain descriptions name the alignment
+  step.
+GATES: tests/gui_parity/run_gui_parity.py on d8f43877b, 97 passed, 0 failed,
+0 declared SKIP; test_gui_engine_parity copper sets IDENTICAL (799 segments,
+128 vias, 0 DRC both fronts). On 52c01eaf0 test_via_pair_parity_gui and
+test_autoroute_tab_gui pass again; test_manifest_plan_parity and
+test_cli_postpass_coverage pass. Modal suite on d8f43877b + 52c01eaf0's
+changes 1496 passed / 0 failed (+44 self-skipped).
 
-e7a8001a2c24a24baca6af4c462c136810ac9844 2026-12-01 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
-Gate record for the FrozenDroid fork release v0.24.2+verdigris.4 (a CLI build for
-Verdigris), a hand audit of the range ddf21ecc..e7a8001a: two commits.
-41604c39 lays guide copper at exactly the minimum spacing and keeps guide
-vias off their own net's pads, and e7a8001a lets a single-net guide change
-layer at a corner.
-(A) Flags and results data: neither commit adds a CLI flag or a results-data
-  key. Their changes run in guide_plan.lay_guides, which the GUI's guide plan
-  calls too, so a GUI route gets them.
-(B) GATES: tests/gui_parity was not run for this release; the wx gates open
-  windows on the desktop of the machine that runs them.
-
-a60d9211130fc69783e71d489d0d60d8b5cf9695 2026-12-01 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
-Gate record for the FrozenDroid fork release v0.24.2+verdigris.3 (a CLI build for
-Verdigris), a hand audit of the range 46910733..a60d9211: two commits.
-45477014 merges only the summaries of the run whose board shipped, and
-a60d9211 lays plane repairs at the net's class via and width under
---escalation off.
-(A) Flags and results data: neither commit adds a CLI flag or a results-data
-  key. Their changes (summary merge, net_rescue escapes, plane cleanup widths,
-  via-to-pad bridges, cap-move re-weld) run inside batch_route, which the GUI
-  calls too, so a GUI route gets them.
-(B) GATES: tests/gui_parity was not run for this release; the wx gates open
-  windows on the desktop of the machine that runs them.
-
-f0e896a747bd0fb50bfbc9dbb56233b858c3be70 2026-11-30 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
-Gate record for the FrozenDroid fork release v0.24.2+verdigris.2 (a CLI build for
-Verdigris), a hand audit of the range 8a079a21..f0e896a7: one commit that
-keeps new copper at its net class width under --escalation off.
-(A) Flags and results data: the commit adds no CLI flag and no results-data
-  key. Its changes (close_soft_joints, _bound_tap_neck, _exact_net_widths,
-  preserve_reconcile_widths, plane_pad_tap) run inside batch_route, which the
-  GUI calls too, so a GUI route with the escalation policy off gets them.
-(B) GATES: tests/gui_parity was not run for this release; the wx gates open
-  windows on the desktop of the machine that runs them.
-
-f02bd541a897fb2fe19e6c6400a4ea27447cc7d6 2026-11-30 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
-Gate record for the FrozenDroid fork release v0.24.2+verdigris.1 (a CLI
-build for Verdigris), not a manual audit. Range a4bd19216..f02bd541a:
-upstream main to be713c55e, then the fork's interleaved connector rows,
-plane-cut retry, --diagonal-cost and --guide-plan (18 commits), Linux,
-KiCad 10.0.8, wxWidgets 3.2.10 GTK.
-(A) Flags: route.py adds --diagonal-cost, --diagonal-chamfer and
-  --guide-plan, which have no GUI control and are listed in
-  test_manifest_plan_parity's ROUTE_KNOWN_GAPS, so a GUI plan replay routes
-  without them. --guide-plan-skip is CLI-only: route.py passes it to its
-  own --guide-plan retry child.
-(B) The upstream commits in the range were not audited by hand here.
-(C) KNOWN DIVERGENCE: the plane-cut retry (route.py _retry_plane_cut,
-  KICAD_PLANE_CUT_RETRY, default on) runs only in route.py's main, after
-  batch_route returns. The GUI calls batch_route, so a GUI route never gets
-  the retry.
-GATES: tests/gui_parity/run_gui_parity.py on 894ef1a45, 90 passed, 3 failed,
-0 declared SKIP. test_manifest_plan_parity failed on the --guide-plan flags
-and passes on f02bd541a, which lists them. test_666_cap_move_gui and
-test_placement_apply_zones_gui fail on a wxGauge "pos <= m_rangeMax" assertion
-in swig_gui._check_connectivity_with_progress under GTK's debug wx; both fail
-the same way on upstream be713c55e, whose kicad_routing_plugin/ is identical.
+364a2466d1cd4ec93b6d0141b0ea769c452276cf 2026-12-02 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Audit of a4bd19216..364a2466d: the work since v0.24.2 -- the #2039-#2111
+issue rounds, PRs #2040-#2101, #2003's Rust geometry kernels and #2079's
+incremental rescue maps (grid_router 0.24.3) (159 commits, merges
+included), macOS, KiCad 10.0.6.
+(A) Flags: bga_fanout.py / qfn_fanout.py add --hole-to-hole-clearance
+  (#2106); none removed, no default changed. The Fanout tab passes the Basic
+  tab's resolved hole-to-hole to both engines and writes the engine's
+  LAST_HOLE_TO_HOLE back as the CLI does (none on a micro span);
+  manifest_to_plan maps it. No dialog control added, so no settings or
+  reset_params change. Signatures: generate_qfn_fanout gains
+  hole_to_hole_clearance; _repair_planes_all gains net_track_widths /
+  net_layer_widths / join_design_rules / netclass_width_floors, which
+  route.py's plane finalize passes on both legs. batch_route,
+  batch_route_diff_pairs and create_plane unchanged.
+(B) Post-passes and results data: report_below_project_rules (--escalation
+  off, writeback off) is report-only and registered CLI-only. The #2105
+  edge rule, escalation-off RunMinima and #2060 record have their
+  update_live_drc_floors halves; free vias (#2067) have apply_via_free on
+  every apply path and the GetIsFree parse twin; trapezoid pads (#2103),
+  copper circles (#2110) and netclass_patterns (#2102) are on both parse
+  paths. _rescue_base_cache (#2079) is in LIVE_COPPER_MEMOS, so a live
+  re-sync drops it.
+  FIXED in db264db86: a stub layer switch's new_width is applied on the live
+  board (board_swaps._apply_segment_layer_mods, #2084); the Differential and
+  Fanout tabs move board text and graphics off copper as the CLI writers do
+  (gui_utils.move_copper_off_copper_board, #2104); the Planes tab refuses a
+  malformed design brief before the run when stitching is on (#2066).
+  KNOWN DIVERGENCE, recorded here: route.py's CLI leg discloses keep-away
+  pour bands on KiCad's refill of the written file when one exists, the GUI
+  leg on zone outlines (disclosure only; pricing identical). The Planes
+  tab's board-text move follows the shared "Move copper text" box, the CLI
+  writer always moves it.
+GATES: tests/gui_parity/run_gui_parity.py on db264db86, 96 passed, 0 failed,
+0 declared SKIP; test_gui_engine_parity copper sets IDENTICAL (799 segments,
+128 vias, 0 DRC both fronts). db264db86..364a2466d changes only the Rust
+CountGrid saturation, incremental_net_map / rebase_no_net_map's refusal of
+a saturated base, and their tests (no CLI or GUI layer). Modal suite on
+44892c977 (tree of 364a2466d) 1477 passed / 0 failed (+44 self-skipped).
 
 a4bd19216d0510d50a7048c3e1af452b38a27c82 2026-11-22 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
 Audit of 501ec2a5..a4bd19216: the work since v0.24.1, #2021's autoroute size

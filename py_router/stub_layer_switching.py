@@ -11,7 +11,7 @@ import math
 from typing import List, Optional, Tuple, Dict
 from dataclasses import dataclass
 
-from kicad_parser import PCBData, Segment, Via, is_immutable_copper
+from kicad_parser import PCBData, Segment, Via, is_immutable_copper, note_segment_layer_edit
 from routing_config import GridRouteConfig
 from routing_utils import point_to_pad_rect_dist
 from connectivity import get_stub_segments, get_stub_direction
@@ -89,7 +89,8 @@ def _locked_net_ids(pcb_data: PCBData) -> frozenset:
 
 def get_stub_info(pcb_data: PCBData, net_id: int, stub_x: float, stub_y: float,
                   stub_layer: str, tolerance: float = STUB_POSITION_TOLERANCE,
-                  include_locked: bool = False) -> Optional[StubInfo]:
+                  include_locked: bool = False,
+                  net_segments_all=None) -> Optional[StubInfo]:
     """
     Gather information about a stub for layer switching analysis.
 
@@ -110,9 +111,14 @@ def get_stub_info(pcb_data: PCBData, net_id: int, stub_x: float, stub_y: float,
     Returns:
         StubInfo with all relevant data, or None if stub can't be analyzed
         (or is locked and include_locked is False)
+
+    net_segments_all: the board's segments of `net_id` in board order, from
+        a caller that reads many stubs of one net while the board's copper
+        stands still (`get_stub_segments`).
     """
     # Get segments forming the stub
-    segments = get_stub_segments(pcb_data, net_id, stub_x, stub_y, stub_layer, tolerance)
+    segments = get_stub_segments(pcb_data, net_id, stub_x, stub_y, stub_layer, tolerance,
+                                 net_segments_all=net_segments_all)
     if not segments:
         return None
 
@@ -147,7 +153,8 @@ def get_stub_info(pcb_data: PCBData, net_id: int, stub_x: float, stub_y: float,
     # This handles cases where get_stub_segments walked wrong direction or chain was incomplete.
     # Using BFS ensures we find a pad that's actually connected to our chain, not a different chain.
     if pad_x is None:
-        layer_segments = [s for s in pcb_data.segments
+        layer_segments = [s for s in (pcb_data.segments if net_segments_all is None
+                                      else net_segments_all)
                           if s.net_id == net_id and s.layer == stub_layer
                           and not getattr(s, 'graphic', False)]  # art is immovable (#337/#583)
         # BFS from chain end position to find connected pad
@@ -349,6 +356,7 @@ def apply_stub_layer_switch(pcb_data: PCBData, stub: StubInfo, new_layer: str,
 
         # Modify in memory
         seg.layer = new_layer
+        note_segment_layer_edit()
 
     # Create pad via if needed (switching from F.Cu without existing via)
     if needs_pad_via_for_switch(stub):
@@ -564,6 +572,7 @@ def revert_stub_layer_switch(pcb_data: 'PCBData', segment_mods: List[Dict], new_
                 abs(seg.end_y - mod['end'][1]) < SEGMENT_MATCH_TOLERANCE and
                 seg.layer == mod['new_layer']):
                 seg.layer = mod['old_layer']
+                note_segment_layer_edit()
                 if 'old_width' in mod:
                     seg.width = mod['old_width']
                 break

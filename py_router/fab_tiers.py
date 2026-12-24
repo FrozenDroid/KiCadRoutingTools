@@ -1038,15 +1038,16 @@ def get_rule_via_floors():
 
 
 def rule_via_floors(extra_floors=None):
-    """The via rules a descent's first choice is held to: this board's
-    `_RULE_VIA_FLOORS`, and the ``first_*`` keys of a net's ``extra_floors``
-    (``GridRouteConfig.rule_floors``) on top. :func:`escalation_rungs` raises
-    the ladder's first rung to them; :func:`drill_meeting_rules` answers for a
-    via a descent site sizes itself (#1727)."""
+    """The via rules every descent is held to: this board's
+    `_RULE_VIA_FLOORS`, and the ``rule_*`` keys of a net's ``extra_floors``
+    (``GridRouteConfig.rule_floors``: its own .kicad_dru via minimums) on
+    top. :func:`escalation_rungs` raises every rung of the ladder to them;
+    :func:`drill_meeting_rules` answers for a via a descent site sizes itself
+    (#1727)."""
     want = dict(_RULE_VIA_FLOORS)
     for k, v in (extra_floors or {}).items():
-        if k.startswith('first_'):
-            want[k[len('first_'):]] = max(want.get(k[len('first_'):], 0.0), v)
+        if k.startswith('rule_'):
+            want[k[len('rule_'):]] = max(want.get(k[len('rule_'):], 0.0), v)
     return want
 
 
@@ -1072,15 +1073,6 @@ def drill_meeting_rules(diameter, drill, drill_floor, ring_floor, floors):
     # Rounded DOWN to 0.1 um, so the ring it leaves is never a rounding under.
     hi = math.floor(round(diameter - 2.0 * ring, 6) * 1e4 + 1e-6) / 1e4
     return max(lo, min(drill, hi))
-
-
-def _first_choice_meets(rungs, floors):
-    """The ladder `--escalation fab` walks on a board whose rules size a via:
-    the first rung raised to meet them, then every tier rung below it, so a
-    descent below a rule is the last thing tried and never the first. An
-    unchanged first rung leaves the ladder as it was."""
-    first = _apply_board_floors(rungs[:1], floors)
-    return first + [r for r in rungs if r['via_diameter'] < first[0]['via_diameter'] - 1e-9]
 
 
 def fab_floor_ladder(copper_layer_count, tier=None, overrides=None):
@@ -1117,26 +1109,24 @@ def escalation_rungs(copper_layer_count, tier=None, overrides=None,
     ladder directly, so the policy is one decision in one place.
 
     ``extra_floors`` (a FLOOR_KEYS dict, e.g. ``GridRouteConfig.rule_floors``
-    for the net being descended) raises the rungs further under ``board``:
-    the .kicad_dru minimums that bind THIS net, which the process-wide board
-    floors cannot carry because they are per net and per layer."""
+    for the net being descended) raises the rungs further: the minimums that
+    bind THIS net, which the process-wide board floors cannot carry because
+    they are per net and per layer."""
     if not may_narrow():
         return []
     rungs = fab_floor_ladder(copper_layer_count, tier, overrides)
     # Per-net floors apply under EVERY policy; GridRouteConfig.rule_floors is
-    # the policy-aware side (it omits the .kicad_dru minimums under ``fab``,
-    # which may go below them, but always carries a non-Default net's own
+    # the policy-aware side (under ``fab`` it carries the .kicad_dru minimums
+    # only, Board Setup's staying soft, and always a non-Default net's own
     # class clearance -- a grading floor the writeback never lowers, #530).
     if extra_floors:
         rungs = _apply_board_floors(rungs, extra_floors)
-    # #1676: the board's own via rules. ``board`` may not go below them;
-    # ``fab`` may, but only after a first choice that meets them, and each rule
-    # a run then breaks is named when the step ends
-    # (design_rules.disclose_step_rules).
+    # #1676: the board's own via rules. No rung goes below them under any
+    # policy: a net that cannot complete above them is left open, and the
+    # step names the rule (design_rules.held_open_rows).
     want = rule_via_floors(extra_floors)
     if want and rungs:
-        rungs = (_apply_board_floors(rungs, want) if _ESCALATION == 'board'
-                 else _first_choice_meets(rungs, want))
+        rungs = _apply_board_floors(rungs, want)
     # #1914: a descended via holds a ring round its drill so another net's
     # copper, kept at the run's clearance off the via's copper, sits at the
     # hole clearance off its hole. Under ``fab`` the ring is PREFERRED: each
@@ -1350,46 +1340,157 @@ def fab_floor_pin_warning(name, val, floor):
             f"to declare a smaller fab capability, or raise the value to silence this.")
 
 
-def enforce_fab_floors(copper_layer_count, tier=None, overrides=None, **params):
+def enforce_fab_floors(copper_layer_count, tier=None, overrides=None,
+                       board_ring=_INSTALLED, thickness=_INSTALLED,
+                       announce=True, via_explicit=False, **params):
     """CLI guard: pin any routing parameter that is below the PHYSICAL fab
     floor (``fab_floor_for_param`` -> ``physical_fab_floor``: the advanced rung,
     or the ``--fab-overrides`` file) UP to that floor, warn, and keep running
     (issue #237). The fab physically can't make sub-floor geometry, so rather
     than abort the run we clamp each out-of-range value to the floor and print
     a warning. Neither the selected tier nor a board minimum pins an explicit
-    request: those bound automatic descents only.
+    request: those bound automatic descents only. The one exception is the
+    via ring: once the floor pins one value of a via pair, the pair is no
+    longer the one asked for, so its size also grows to hold the board's
+    declared ``min_via_annular_width`` (#2113; :func:`resolve_via_pair`,
+    which the GUI calls too) -- capped, for an EXPLICIT pair
+    (``via_explicit``: both --via-size and --via-drill given), at the ring
+    the pair itself asked for.
 
     Each CLI passes the params it accepts (track_width, clearance,
     clearance_ceiling, via_size, via_drill, hole_to_hole_clearance); None values
     skip. Returns a
     ``{param_name: pinned_floor}`` dict of the clamps applied (empty if all in
-    range) so the caller can write the pinned values back onto its parsed args."""
-    viols = check_param_floors(copper_layer_count, tier, overrides, **params)
+    range) so the caller can write the pinned values back onto its parsed args.
+
+    ``board_ring`` and ``thickness`` default to this run's installed board
+    floors and thickness; a planner predicting a step passes its own (the
+    floors from :func:`policy_floors_from_args`) with ``announce`` False, so
+    the prediction runs this same code and changes no process state."""
+    if board_ring is _INSTALLED:
+        board_ring = _BOARD_FLOORS.get('annular')
+    say = print if announce else (lambda *a, **k: None)
     pinned = {}
-    for name, val, floor in viols:
-        print(fab_floor_pin_warning(name, val, floor))
-        pinned[name] = floor
-    # #1433: the size and drill floors hold one value at a time; the via must
-    # also keep a copper ring around its hole.
+    for name, val in params.items():
+        if val is None:
+            continue
+        floor = fab_floor_for_param(name, copper_layer_count, tier, overrides,
+                                    thickness=thickness)
+        if floor is not None and val < floor - 1e-9:
+            say(fab_floor_pin_warning(name, val, floor))
+            pinned[name] = floor
+    # #1433 + #2113: the via pair as both fronts draw it, through the one
+    # rule (resolve_via_pair): each value floored, the size grown to keep a
+    # ring round the drill, and the board's ring held once a value is pinned.
     if 'via_size' in params and 'via_drill' in params:
         vs = pinned.get('via_size', params.get('via_size'))
         vd = pinned.get('via_drill', params.get('via_drill'))
-        new_vs = via_size_for_annular_ring(vs, vd, copper_layer_count, tier,
-                                           overrides)
-        if new_vs is not None and vs is not None and new_vs > vs:
-            ring = min_via_annular_ring(copper_layer_count, tier, overrides)
-            print(f"  WARNING: --via-size {vs} with --via-drill {vd} leaves an "
-                  f"annular ring of {(vs - vd) / 2.0:.4g} mm, below the "
-                  f"{ring:.4g} mm the physical fab floor's via implies (a "
-                  f"drill wider than its pad has no ring at all); pinning "
-                  f"--via-size up to {new_vs}. Pass --fab-overrides to "
-                  f"declare a smaller fab capability, or give a via that "
-                  f"holds its drill to silence this.")
-            pinned['via_size'] = new_vs
+        pair = resolve_via_pair(params.get('via_size'), params.get('via_drill'),
+                                copper_layer_count, tier, overrides,
+                                board_ring=board_ring, thickness=thickness,
+                                explicit=via_explicit)
+        line = via_ring_pin_warning(vs, vd, pair, board_ring)
+        if line:
+            say(line)
+            pinned['via_size'] = pair.size
     return pinned
 
 
-def min_via_annular_ring(copper_layer_count, tier=None, overrides=None):
+def via_ring_pin_warning(vs, vd, pair, board_ring):
+    """The line saying a via pair's SIZE grew to hold an annular ring (#1433,
+    #2113), or None when it did not: ``vs``/``vd`` the pair after each value's
+    own floor, ``pair`` what :func:`resolve_via_pair` drew, ``board_ring`` the
+    board ring the run holds. Both fronts say it in these words
+    (enforce_fab_floors, the GUI's ``_effective_via_size``)."""
+    if pair.size is None or vs is None or not pair.size > vs + 1e-12:
+        return None
+    if pair.board_ring is not None and pair.board_ring > (pair.fab_ring or 0.0):
+        why = (f"{pair.ring:.4g} mm the board's min_via_annular_width "
+               f"declares" if pair.board_ring >= (board_ring or 0.0) - 1e-9 else
+               f"{pair.ring:.4g} mm the pair itself asked for (the "
+               f"board's min_via_annular_width {board_ring:g} mm is "
+               f"above it, so an explicit pair holds its own)")
+    else:
+        why = (f"{pair.ring:.4g} mm the physical fab floor's via implies "
+               f"(a drill wider than its pad has no ring at all)")
+    return (f"  WARNING: --via-size {vs} with --via-drill {vd} leaves an "
+            f"annular ring of {(vs - vd) / 2.0:.4g} mm, below the "
+            f"{why}; pinning --via-size up to {pair.size}. Pass "
+            f"--fab-overrides to declare a smaller fab capability, or "
+            f"give a via that holds its drill to silence this.")
+
+
+#: What :func:`resolve_via_pair` draws for one asked via pair: ``size`` and
+#: ``drill`` as drawn, ``pinned`` the ``{name: value}`` it moved, ``ring`` the
+#: annular ring the size was made to hold, ``fab_ring`` the physical floor's
+#: (None when the floor declares no via), and ``board_ring`` the board ring
+#: held (None when none is).
+ViaPair = collections.namedtuple(
+    'ViaPair', ('size', 'drill', 'pinned', 'ring', 'fab_ring', 'board_ring'))
+
+
+def resolve_via_pair(via_size, via_drill, copper_layer_count, tier=None,
+                     overrides=None, board_ring=None, thickness=_INSTALLED,
+                     explicit=False):
+    """The via a run draws for an ASKED pair -- the one rule both fronts call
+    (``enforce_fab_floors`` on the CLIs, ``_effective_via_size`` in the GUI),
+    whether the pair was given explicitly or read off the board's Default
+    net class.
+
+    1. Each value is pinned up to the PHYSICAL fab floor
+       (``fab_floor_for_param``), as for every other parameter.
+    2. The size grows to keep the floor's annular ring round the drill
+       (``via_size_for_annular_ring``, #1433).
+    3. Once step 1 pinned either value, the pair is no longer the one asked
+       for, so the size also holds ``board_ring``, the board's declared
+       ``min_via_annular_width`` (#2113). A pair that needs no pin is drawn
+       as asked.
+    4. For an ``explicit`` pair -- the operator's own (both --via-size and
+       --via-drill, or both GUI override boxes), not one filled from the
+       net class or sized by a step -- the board ring held is capped at the
+       ring the pair asked for, ``(via_size - via_drill) / 2``: a request
+       below a Board Setup minimum marks it stale for the run, as for the
+       other sizes. So the ring held is max(fab ring, min(board ring, asked
+       ring)). A class or self-sized pair holds the board ring as declared
+       (#1775 raises such a via to it under ``board``).
+
+    ``board_ring`` is the ring as the run's floors hold it (the CLIs'
+    installed board floors; the GUI reads the same off the live board).
+    Returns a :data:`ViaPair`."""
+    def _floored(name, val):
+        if val is None:
+            return None
+        floor = fab_floor_for_param(name, copper_layer_count, tier, overrides,
+                                    thickness=thickness)
+        return floor if floor is not None and val < floor - 1e-9 else val
+
+    size = _floored('via_size', via_size)
+    drill = _floored('via_drill', via_drill)
+    pinned = {n: v for n, v, asked in (('via_size', size, via_size),
+                                       ('via_drill', drill, via_drill))
+              if v != asked}
+    fab_ring = min_via_annular_ring(copper_layer_count, tier, overrides,
+                                    thickness=thickness)
+    held = float(board_ring) if pinned and board_ring else None
+    if held is not None and explicit:
+        held = min(held, (float(via_size) - float(via_drill)) / 2.0)
+        if held <= 0:
+            held = None   # the pair asked for no ring: the fab's alone
+    # Nothing to hold beyond the floor's own ring: pass None, so a floor that
+    # declares no via leaves the pair alone (a 0.0 ring would still grow a
+    # drill wider than its pad to drill + 0).
+    min_ring = None if held is None else max(fab_ring or 0.0, held)
+    grown = via_size_for_annular_ring(size, drill, copper_layer_count, tier,
+                                      overrides, min_ring=min_ring,
+                                      thickness=thickness)
+    if grown is not None and size is not None and grown > size + 1e-12:
+        size = pinned['via_size'] = grown
+    ring = min_ring if min_ring is not None else fab_ring
+    return ViaPair(size, drill, pinned, ring, fab_ring, held)
+
+
+def min_via_annular_ring(copper_layer_count, tier=None, overrides=None,
+                         thickness=_INSTALLED):
     """The smallest via annular ring (mm) the PHYSICAL fab floor implies (#1433).
 
     The ring is (diameter - drill) / 2. The floor's smallest via -- the
@@ -1399,27 +1500,36 @@ def min_via_annular_ring(copper_layer_count, tier=None, overrides=None):
     (0.15-0.25), which every via the router lays would fail. None when the
     floor declares no via.
     """
-    dia = fab_floor_for_param('via_size', copper_layer_count, tier, overrides)
-    drill = fab_floor_for_param('via_drill', copper_layer_count, tier, overrides)
+    dia = fab_floor_for_param('via_size', copper_layer_count, tier, overrides,
+                              thickness=thickness)
+    drill = fab_floor_for_param('via_drill', copper_layer_count, tier, overrides,
+                                thickness=thickness)
     if dia is None or drill is None:
         return None
     return max(0.0, round((dia - drill) / 2.0, 6))
 
 
 def via_size_for_annular_ring(via_size, via_drill, copper_layer_count,
-                              tier=None, overrides=None):
+                              tier=None, overrides=None, min_ring=None,
+                              thickness=_INSTALLED):
     """`via_size`, pinned UP so the via keeps the floor's annular ring (#1433).
 
     The size/drill floors are checked one value at a time, so a via could pass
     both and have no copper ring at all: `--via-size 0.45 --via-drill 0.508`
     laid 138 vias whose drill is wider than their pad. The DRILL is the hole
     the caller asked for, so the pad grows to drill + 2 x ring. Returns the
-    value unchanged when either is None or the ring already holds. Shared by
-    the CLIs' enforce_fab_floors and the GUI's effective via size.
+    value unchanged when either is None or the ring already holds. Called
+    through :func:`resolve_via_pair`, which both fronts share.
+
+    ``min_ring`` raises the ring the size must hold above the physical
+    floor's (the board's own `min_via_annular_width`).
     """
     if via_size is None or via_drill is None:
         return via_size
-    ring = min_via_annular_ring(copper_layer_count, tier, overrides)
+    ring = min_via_annular_ring(copper_layer_count, tier, overrides,
+                                thickness=thickness)
+    if min_ring is not None:
+        ring = max(ring or 0.0, float(min_ring))
     if ring is None or (via_size - via_drill) / 2.0 >= ring - 1e-9:
         return via_size
     # Rounded UP to the 0.1 um grid, never to nearest: an imperial drill
@@ -1803,11 +1913,28 @@ def escalation_report_line():
                      f"{r['site']} {r['requested']:g} mm")
     if per_net:
         mins = {}
+        reqs = {}
         for r in per_net:
             k = r['kind']
             mins[k] = r['delivered'] if k not in mins else min(mins[k], r['delivered'])
-        kinds = ', '.join(f"smallest {k.replace('_', ' ')} {v:g} mm"
-                          for k, v in sorted(mins.items()))
+            reqs.setdefault(k, set()).add(round(float(r['requested']), 4))
+
+        def _requested(vals):
+            """The request(s) this kind was measured against. More than one is
+            kept explicit: a single number would misread as THE run's request
+            (a net measured against its input track's 0.2 mm while the run
+            asked --track-width 0.1)."""
+            u = sorted(vals)
+            if len(u) == 1:
+                return f"{u[0]:g}"
+            if len(u) <= 3:
+                return ', '.join(f"{x:g}" for x in u)
+            return f"{u[0]:g}-{u[-1]:g}"
+
+        kinds = ', '.join(
+            f"smallest {k.replace('_', ' ')} {v:g} mm vs "
+            f"{_requested(reqs[k])} mm requested"
+            for k, v in sorted(mins.items()))
         parts.append(f"{sum(r['count'] for r in per_net)} feature(s) on "
                      f"{len({r['net'] for r in per_net})} net(s) delivered below "
                      f"the requested size ({kinds})")
@@ -2169,6 +2296,25 @@ def set_policy_from_args(args, pcb_path=None):
     (``args.no_fix_drc_settings``) means the project writeback will not run:
     see :func:`board_policy_floors`. Call it after ``args.clearance`` is
     resolved (the run's clearance is the request the floor is capped at)."""
+    floors = policy_floors_from_args(args, pcb_path)
+    policy = getattr(args, 'escalation', None) or DEFAULT_ESCALATION
+    writeback = not getattr(args, 'no_fix_drc_settings', False)
+    set_escalation_policy(policy, floors, writeback=writeback)
+    set_board_thickness(board_thickness_of_file(pcb_path))      # #502
+    # #1914: the copper-to-hole clearance the descent ladder prefers a via's
+    # ring to hold (board_hole_clearance, the resolver the GUI uses too),
+    # paired with the run's clearance, resolved by the caller before this.
+    _hc = board_hole_clearance(pcb_file=pcb_path)
+    set_via_hole_clearance(_hc, getattr(args, 'clearance', None))
+    return floors
+
+
+def policy_floors_from_args(args, pcb_path=None, announce=True):
+    """The board floors :func:`set_policy_from_args` installs, computed
+    without installing them: ``args`` is anything carrying the CLI's
+    attribute names (``escalation``, ``no_fix_drc_settings`` and the
+    requested sizes), so a planner can predict the floors a step will run
+    at through the same code. ``announce`` False says nothing."""
     import json
     floors = {}
     graded = None
@@ -2192,7 +2338,7 @@ def set_policy_from_args(args, pcb_path=None):
                 _mc = rules.get('min_clearance')
             if _mc != rules.get('min_clearance'):
                 _declared['min_clearance'] = _mc
-                if getattr(args, 'escalation', None) == 'board':
+                if announce and getattr(args, 'escalation', None) == 'board':
                     print(f"  --escalation board: rules.min_clearance "
                           f"{rules.get('min_clearance'):g} mm is a pad clearance "
                           f"override the writeback capped the rule at, not a "
@@ -2207,20 +2353,13 @@ def set_policy_from_args(args, pcb_path=None):
             rules = {}
     policy = getattr(args, 'escalation', None) or DEFAULT_ESCALATION
     writeback = not getattr(args, 'no_fix_drc_settings', False)
-    floors = board_policy_floors(
+    return board_policy_floors(
         policy, floors, {k: getattr(args, k, None) for k in _REQUEST_FLOOR_KEY},
         graded, writeback=writeback,
-        graded_floors=(graded_board_floors(rules, announce=True)
+        graded_floors=(graded_board_floors(rules, announce=announce)
                        if pcb_path and policy == 'board' and not writeback
-                       else None))
-    set_escalation_policy(policy, floors, writeback=writeback)
-    set_board_thickness(board_thickness_of_file(pcb_path))      # #502
-    # #1914: the copper-to-hole clearance the descent ladder prefers a via's
-    # ring to hold (board_hole_clearance, the resolver the GUI uses too),
-    # paired with the run's clearance, resolved by the caller before this.
-    _hc = board_hole_clearance(pcb_file=pcb_path)
-    set_via_hole_clearance(_hc, getattr(args, 'clearance', None))
-    return floors
+                       else None),
+        announce=announce)
 
 
 def board_thickness_of_file(pcb_path):
@@ -2239,7 +2378,7 @@ def board_thickness_of_file(pcb_path):
 
 
 def board_policy_floors(policy, floors, requested, graded_clearance,
-                        writeback=True, graded_floors=None):
+                        writeback=True, graded_floors=None, announce=True):
     """The floors ``--escalation board`` bounds descents at, for ONE run --
     shared by the CLI (:func:`set_policy_from_args`) and the GUI
     (:func:`set_fab_tier_from_config`) so the two fronts cannot disagree.
@@ -2258,8 +2397,10 @@ def board_policy_floors(policy, floors, requested, graded_clearance,
     if policy != 'board':
         return dict(floors or {})
     if writeback:
-        return drop_stale_board_floors(floors, requested)
+        return drop_stale_board_floors(floors, requested, announce=announce)
     out = floor_board_rules_at_graded(
-        floors if graded_floors is None else graded_floors, requested)
+        floors if graded_floors is None else graded_floors, requested,
+        announce=announce)
     return floor_board_clearance_at_class(
-        out, graded_clearance, (requested or {}).get('clearance'))
+        out, graded_clearance, (requested or {}).get('clearance'),
+        announce=announce)

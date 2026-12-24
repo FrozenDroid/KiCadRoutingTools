@@ -20,8 +20,9 @@ so one pcbnew run yields both the diagnosis and the strap targets.
 The pcbnew script is STRAIGHT-LINE module scope on purpose: pcbnew
 scripting segfaults when board work happens inside functions/loops.
 
-Availability: needs KiCad's bundled python (macOS/Windows) or a system
-python with pcbnew (Linux distro installs). All entry points degrade to
+Availability: needs KiCad's bundled python (macOS/Windows, KiCad 9 and 10;
+KiCad 11 bundles none) or a system python with pcbnew (Linux distro
+installs). All entry points degrade to
 None when unavailable; callers fall back to the raster model. That
 degradation is SILENT by design, so a discovery bug reads as a modelling
 quirk rather than a missing capability -- #647 shipped with the Windows
@@ -42,7 +43,7 @@ from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import kicad_locate
 from kicad_quiet import QUIET_WX_SOURCE
-from swig_compat import patch_swig_iterators as _patch_swig_iterators
+from swig_compat import patch_swig_iterators as _patch_swig_iterators, pcbnew_env
 
 # #795: repin_netcodes_from_file() walks board.GetTracks() in the pcbnew
 # subprocess, which imports THIS module -- so the alias must be restored here
@@ -264,14 +265,14 @@ def find_kicad_python() -> Optional[str]:
         # `cand is sys.executable` LITERALLY -- a path DERIVED from sys.prefix
         # (the GUI case, see _this_interpreter) is a reconstruction, so it
         # gets probed like any other candidate rather than trusted.
-        if cand and cand == sys.executable and 'pcbnew' in sys.modules:
+        if cand and cand == sys.executable and sys.modules.get('pcbnew') is not None:
             found = cand           # the GUI plugin on a python-exe front
             break
         if not os.path.isfile(cand):
             continue
         try:
-            if subprocess.run([cand, '-c', 'import pcbnew'],
-                              capture_output=True, timeout=120).returncode == 0:
+            if subprocess.run([cand, '-c', 'import pcbnew'], capture_output=True, timeout=120,
+                              env=pcbnew_env()).returncode == 0:
                 found = cand
                 break
         except Exception:
@@ -512,8 +513,9 @@ class RefillStatus(NamedTuple):
         """One clause naming the real cause, for a fallback notice."""
         base = {
             'ok': 'the KiCad refill succeeded',
-            'no_kicad_python': ('no python with pcbnew found; set KICAD_PYTHON '
-                                'to KiCad\'s bundled interpreter'),
+            'no_kicad_python': ('no python with pcbnew found (KiCad 11 and later '
+                                'bundle none); on KiCad 9 or 10 set KICAD_PYTHON to '
+                                'KiCad\'s bundled interpreter'),
             'memoised_failure': ('the KiCad refill already failed on these '
                                  'exact board+project bytes in this process'),
             'refill_failed': 'the KiCad refill failed',
@@ -634,7 +636,7 @@ def refill_islands_ex(board_file: str, timeout: int = EXACT_FILL_TIMEOUT,
         # for the net re-pin (LoadBoard flips netcodes over stale fills).
         r = subprocess.run([kpy, script, staged, filled,
                             os.path.dirname(os.path.abspath(__file__))],
-                           capture_output=True, text=True, timeout=timeout)
+                           capture_output=True, text=True, timeout=timeout, env=pcbnew_env())
         if 'REFILL_OK' not in (r.stdout or '') or not os.path.isfile(filled):
             _why = (r.stderr or '').strip()[-200:]
             if verbose:
@@ -735,7 +737,7 @@ def write_filled_board(board_file: str, dst_file: str,
         filled = os.path.join(tmpdir, stem + '_filled.kicad_pcb')
         r = subprocess.run([kpy, script, staged, filled,
                             os.path.dirname(os.path.abspath(__file__))],
-                           capture_output=True, text=True, timeout=timeout)
+                           capture_output=True, text=True, timeout=timeout, env=pcbnew_env())
         if 'REFILL_OK' not in (r.stdout or '') or not os.path.isfile(filled):
             _why = (r.stderr or '').strip()[-200:]
             if verbose:
@@ -832,6 +834,48 @@ def point_in_poly(x: float, y: float,
     return inside
 
 
+# Elements per (points x edges) temporary in points_in_poly: 8 MB per float64
+# array, however large the island or the batch.
+_PIP_CHUNK_ELEMS = 1 << 20
+
+
+def points_in_poly(xs, ys, poly: List[Tuple[float, float]]):
+    """`point_in_poly` over many points at once: a numpy bool array, element
+    k equal to point_in_poly(xs[k], ys[k], poly) bit for bit (same float64
+    operations in the same order, `<` on the boundary as there).
+
+    A point below every vertex or at/above every vertex crosses no edge, so
+    only the points inside the poly's y-span are evaluated (all of them when
+    a vertex is NaN), in chunks of _PIP_CHUNK_ELEMS elements so peak memory
+    stays bounded."""
+    import numpy as np
+    X = np.asarray(xs, dtype=float).reshape(-1)
+    Y = np.asarray(ys, dtype=float).reshape(-1)
+    out = np.zeros(X.size, dtype=bool)
+    if X.size == 0 or len(poly) == 0:
+        return out
+    pv = np.asarray(poly, dtype=float).reshape(-1, 2)
+    x1, y1 = pv[:, 0], pv[:, 1]
+    x2, y2 = np.roll(x1, -1), np.roll(y1, -1)
+    dx, dy = x2 - x1, y2 - y1
+    if np.isnan(y1).any():
+        cand = np.arange(X.size)
+    else:
+        cand = np.nonzero((Y >= y1.min()) & (Y < y1.max()))[0]
+    if cand.size == 0:
+        return out
+    step = max(1, _PIP_CHUNK_ELEMS // len(pv))
+    with np.errstate(divide='ignore', invalid='ignore'):
+        for lo in range(0, cand.size, step):
+            idx = cand[lo:lo + step]
+            yc = Y[idx][:, None]
+            # xc is read only where the edge straddles yc, so dy != 0 there.
+            xc = x1 + (yc - y1) * dx / dy
+            cross = ((y1 > yc) != (y2 > yc)) & (X[idx][:, None] < xc)
+            out[idx] = (np.count_nonzero(cross, axis=1) & 1) == 1
+    return out
+
+
 def exact_clusters(pcb_data, net_id: int, islands,
                    tolerance: float = 0.06):
     """Deterministic KiCad-truth connectivity clusters for one net.
@@ -862,7 +906,6 @@ def exact_clusters(pcb_data, net_id: int, islands,
     is not a legal start for a track, a copper point is.
     len(clusters) > 1 => KiCad demands links.
     """
-    import math as _m
     from kicad_oracle import _net_track_components, _cluster_points
     from kicad_parser import pad_is_plated_through
 
@@ -893,25 +936,62 @@ def exact_clusters(pcb_data, net_id: int, islands,
         if ra != rb:
             parent[rb] = ra
 
-    _samples_cache = {}
+    _edges_cache = {}
 
-    def _island_samples(ii):
-        if ii not in _samples_cache:
-            _samples_cache[ii] = sample_poly_edges(islands[ii][1], cap=2000)
-        return _samples_cache[ii]
+    def _island_touches_pad(ii, p, reach):
+        # (the island's edges whose box comes within `reach` of the pad's
+        # centre, each measured exactly against the pad's copper)
+        import numpy as _np
+        from check_drc import segment_pad_gap
+        if ii not in _edges_cache:
+            poly = islands[ii][1]
+            a = _np.asarray(poly, float)
+            b = _np.roll(a, -1, axis=0)
+            _edges_cache[ii] = (a, b, _np.minimum(a, b), _np.maximum(a, b),
+                                a.min(axis=0), a.max(axis=0))
+        a, b, lo, hi, plo, phi = _edges_cache[ii]
+        px, py = p.global_x, p.global_y
+        if px + reach < plo[0] or px - reach > phi[0] \
+                or py + reach < plo[1] or py - reach > phi[1]:
+            return False
+        near = _np.nonzero((hi[:, 0] >= px - reach) & (lo[:, 0] <= px + reach)
+                           & (hi[:, 1] >= py - reach)
+                           & (lo[:, 1] <= py + reach))[0]
+        for k in near:
+            if segment_pad_gap(a[k, 0], a[k, 1], b[k, 0], b[k, 1],
+                               p) <= tolerance:
+                return True
+        return False
 
-    # Island <-> copper components.
+    # Island <-> copper components: a segment joins an island on its own
+    # layer when either end lies inside; a via joins any island it lies in.
+    # One points_in_poly call per island tests the layer's segment ends and
+    # every via together.
+    import numpy as _np
+    segs_by_layer: dict = {}
+    for i, s in enumerate(segs):
+        segs_by_layer.setdefault(s.layer, []).append(i)
+    via_xy = [(v.x, v.y) for v in vias]
+    layer_pts: dict = {}
     for ii, (layer, poly) in enumerate(islands):
         inode = ('i', ii)
         parent.setdefault(inode, inode)
-        for i, s in enumerate(segs):
-            if s.layer != layer:
-                continue
-            if point_in_poly(s.start_x, s.start_y, poly) \
-                    or point_in_poly(s.end_x, s.end_y, poly):
+        lidx = segs_by_layer.get(layer, [])
+        if layer not in layer_pts:
+            pts = ([(segs[i].start_x, segs[i].start_y) for i in lidx]
+                   + [(segs[i].end_x, segs[i].end_y) for i in lidx]
+                   + via_xy)
+            layer_pts[layer] = (_np.array([p[0] for p in pts], dtype=float),
+                                _np.array([p[1] for p in pts], dtype=float))
+        if not layer_pts[layer][0].size:
+            continue
+        ins = points_in_poly(*layer_pts[layer], poly).tolist()
+        n = len(lidx)
+        for k, i in enumerate(lidx):
+            if ins[k] or ins[n + k]:
                 union(inode, ('c', comp_of_seg[i]))
-        for j, v in enumerate(vias):
-            if point_in_poly(v.x, v.y, poly):
+        for j in range(len(via_xy)):
+            if ins[2 * n + j]:
                 union(inode, ('c', comp_of_via[j]))
 
     # Pads <-> copper (position lookup through the authoritative comps) and
@@ -935,12 +1015,19 @@ def exact_clusters(pcb_data, net_id: int, islands,
             if root is not None:
                 union(pnode, ('c', root))
                 break
-        # Pad <-> island: NEVER by center containment -- a thermal-relief
-        # connection excludes the pad area from the filled polygon (the
-        # spokes land on the pad ring), so the center tests OUTSIDE the
-        # fill. Touch = any island boundary sample within the pad's copper
-        # reach (+tol). zone_connection=none pads stay separate for free:
-        # their fill keeps full clearance, beyond the reach test.
+        # Pad <-> island: NEVER by center containment alone -- a
+        # thermal-relief connection excludes the pad area from the filled
+        # polygon (the spokes land on the pad ring), so the center tests
+        # OUTSIDE the fill. Touch = the island's BOUNDARY within `tolerance`
+        # of the pad's COPPER, measured on the pad's own shape
+        # (check_drc.segment_pad_gap over the island's edges near it): a
+        # spoke's end lies on the pad, the relief gap and a NONE pad's
+        # clearance lie beyond it. Measured from the pad's bounding CIRCLE
+        # (half its longer side), a 2.8 x 0.74 mm header finger reached the
+        # fill islands round its neighbours 1.27 mm away: its own island,
+        # cut off by the tracks between the fingers, read as joined, and the
+        # oracle asked no link for a pad KiCad grades open (the #346 class,
+        # pad <-> island).
         _pr = max(p.size_x, p.size_y) / 2.0 + tolerance
         for ii, (layer, poly) in enumerate(islands):
             if not (_th or '*.Cu' in p.layers or layer in p.layers):
@@ -948,10 +1035,8 @@ def exact_clusters(pcb_data, net_id: int, islands,
             if point_in_poly(p.global_x, p.global_y, poly):
                 union(pnode, ('i', ii))
                 continue
-            for sx, sy in _island_samples(ii):
-                if _m.hypot(sx - p.global_x, sy - p.global_y) <= _pr:
-                    union(pnode, ('i', ii))
-                    break
+            if _island_touches_pad(ii, p, _pr):
+                union(pnode, ('i', ii))
 
     # Pad <-> pad: copper-overlap union (the dual-pad / castellated class).
     # Two same-net pads whose copper physically overlaps are one cluster
@@ -1141,15 +1226,24 @@ def exact_unconnected(board_file: str, net_names=None, pcb_data=None,
 
     # Debris sweep on every other net with copper: pad-less components.
     from kicad_oracle import _net_track_components
+    # Each net's copper in board order, bucketed once: the sweep reads the
+    # board and moves nothing, and a scan of every track per net was the
+    # sweep's own cost on a board of many nets.
+    segs_of: Dict[int, list] = {}
+    for s in pcb_data.segments:
+        segs_of.setdefault(s.net_id, []).append(s)
+    vias_of: Dict[int, list] = {}
+    for v in pcb_data.vias:
+        vias_of.setdefault(v.net_id, []).append(v)
     for nid, net in pcb_data.nets.items():
         if not net.name or net.name in names:
             continue
-        segs = [s for s in pcb_data.segments if s.net_id == nid]
-        vias = [v for v in pcb_data.vias if v.net_id == nid]
+        segs = segs_of.get(nid, [])
+        vias = vias_of.get(nid, [])
         if not segs and not vias:
             continue
         pads = pcb_data.pads_by_net.get(nid, [])
-        comps = _net_track_components(pcb_data, nid)
+        comps = _net_track_components(pcb_data, nid, net_copper=(segs, vias))
         comp_of_seg, comp_of_via, csegs, cvias, _cl2 = comps
         if not comp_of_seg and not comp_of_via:
             continue
