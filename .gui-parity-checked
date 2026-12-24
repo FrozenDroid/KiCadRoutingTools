@@ -1,13 +1,15 @@
-5430bca7c0905d7dade20fe1bbbfaf69afe0c8f7 2026-12-23 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+e4f4c1ba30db542028cec335edf491e62791fc8e 2026-12-24 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
 Gate record for the FrozenDroid fork release v0.24.19+verdigris.1 (a CLI build for
-Verdigris), a hand audit of the range a4e034e0..5430bca7: the merge of upstream
+Verdigris), a hand audit of the range a4e034e0..e4f4c1ba: the merge of upstream
 v0.24.19, whose own audit is the record below, and the fork's changes on top of
 it. No kicad_routing_plugin change of the fork. The crate is upstream's with the
 fork's diagonal cost, so the binaries are built new.
 (A) Flags and results data: no new flag, kwarg or results-data key of the fork;
-  --guide-plan-skip has help text now. One new environment knob,
-  KICAD_POUR_BARRIER_BLOCK, which the bus step sets for its own route.py calls
-  (awx_settings.ROUTER_ENV), also when the GUI starts it.
+  --guide-plan-skip has help text now. Three new environment
+  knobs, which both fronts read: KICAD_POUR_BARRIER_BLOCK, which the bus step
+  sets for its own route.py calls (awx_settings.ROUTER_ENV), also when the GUI
+  starts it; KICAD_POWER_TRUNK_FIRST and KICAD_RESCUE_FAR_WAYS, whose defaults
+  are upstream's behaviour.
 (B) GATES: tests/gui_parity test_engine_kwarg_parity and
   test_manifest_plan_parity pass with the range.
 
