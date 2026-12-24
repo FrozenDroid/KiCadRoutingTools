@@ -10074,6 +10074,9 @@ def add_route_to_pcb_data(pcb_data: PCBData, result: dict, debug_lines: bool = F
     # Copper epoch (rescue map cache, 2026-08-14 profiling): every commit
     # through this choke point invalidates cached pristine obstacle maps.
     pcb_data._copper_epoch = getattr(pcb_data, '_copper_epoch', 0) + 1
+    if getattr(pcb_data, '_branch_necks', None):   # --branch-necks
+        from single_ended_routing import recall_branch_copper
+        recall_branch_copper(pcb_data, new_segments, result.get('new_vias') or [])
 
     # Get all unique net_ids from new segments
     net_ids = set(s.net_id for s in new_segments)

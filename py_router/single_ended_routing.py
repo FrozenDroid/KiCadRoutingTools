@@ -4224,27 +4224,40 @@ def _branches(pcb_data, net_id):
 def register_branch(pcb_data, net_id, segments, vias, pad):
     """Record new copper of ``net_id`` as a branch that feeds ``pad``."""
     _branches(pcb_data, net_id).append(
-        {'copper': list(segments) + list(vias), 'pad': pad})
+        {'copper': list(segments) + list(vias), 'ripped': [], 'pad': pad})
+
+
+def _live_branches(pcb_data, net_id):
+    """The branches of ``net_id`` that have copper on the board."""
+    reg = getattr(pcb_data, '_branch_necks', None) or {}
+    return [b for b in reg.get(net_id, ()) if b['copper']]
+
+
+def _move_branch_copper(pcb_data, items, src, dst):
+    ids = {id(x) for x in items}
+    for branches in (getattr(pcb_data, '_branch_necks', None) or {}).values():
+        for b in branches:
+            b[dst] += [c for c in b[src] if id(c) in ids]
+            b[src] = [c for c in b[src] if id(c) not in ids]
 
 
 def forget_branch_copper(pcb_data, segments, vias):
-    """Drop removed tracks and vias from the branches, and each branch that
-    has no copper left, with its pad (remove_route_from_pcb_data)."""
-    reg = getattr(pcb_data, '_branch_necks', None)
-    if not reg:
-        return
-    gone = {id(x) for x in list(segments) + list(vias)}
-    for net_id, branches in reg.items():
-        for b in branches:
-            b['copper'] = [c for c in b['copper'] if id(c) not in gone]
-        reg[net_id] = [b for b in branches if b['copper']]
+    """Take removed tracks and vias off the branches; a branch without copper
+    counts no more, nor does its pad (remove_route_from_pcb_data)."""
+    _move_branch_copper(pcb_data, list(segments) + list(vias), 'copper', 'ripped')
+
+
+def recall_branch_copper(pcb_data, segments, vias):
+    """Give the branches back the tracks and vias that a restore puts on the
+    board again (add_route_to_pcb_data)."""
+    _move_branch_copper(pcb_data, list(segments) + list(vias), 'ripped', 'copper')
 
 
 def on_branch(pcb_data, net_id, x, y, r=0.0) -> bool:
     """Is the point (x, y), or a disc of radius ``r`` around it, on a branch
     of ``net_id`` laid earlier: within the copper of a branch's track or via,
     or in the pad a branch feeds?"""
-    branches = getattr(pcb_data, '_branch_necks', {}).get(net_id)
+    branches = _live_branches(pcb_data, net_id)
     if not branches:
         return False
     from check_drc import point_to_pad_distance
@@ -4269,7 +4282,7 @@ def lands_on_branch(pcb_data, net_id, segments, vias=()) -> bool:
     """Does new copper of ``net_id`` touch a branch laid earlier: start, end
     or bend on it (on_branch), or cross its copper on a layer? Such copper
     would send another pad's current through the branch."""
-    branches = getattr(pcb_data, '_branch_necks', {}).get(net_id)
+    branches = _live_branches(pcb_data, net_id)
     if not branches:
         return False
     pts = [(p, getattr(s, 'width', 0.0) / 2)
@@ -7952,7 +7965,7 @@ def _route_multipoint_taps_impl(
     _branch_on = _branch_neck_allowed(config)
     # A phase-3 retry hands this call the net's earlier taps again: their
     # branches count too.
-    _prior = getattr(pcb_data, '_branch_necks', {}).get(net_id, ())
+    _prior = _live_branches(pcb_data, net_id)
     for _b in _prior:
         _branch_ids.update(id(_x) for _x in _b['copper'])
         for _i, _p in enumerate(pad_info):

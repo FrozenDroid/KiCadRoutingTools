@@ -18,7 +18,7 @@ Checks:
   1. Unit: the branch neck is allowed only under ``off`` with the flag.
   1b. Unit: new copper that crosses a branch on its layer, or ends on it,
      touches it; removing the branch's copper, or dropping the result that
-     laid it, forgets the branch.
+     laid it, forgets the branch, and restoring its copper recalls it.
   2. Unit: the static box-in verdict gives the clearance the map was stamped
      at -- the widest class among the routed nets -- not the run's base.
   3. End to end, ``off`` with --branch-necks, net at 1.2 mm: all three pads
@@ -89,10 +89,11 @@ finally:
 print("1b. lands_on_branch and forget_branch_copper")
 import types                                                 # noqa: E402
 from kicad_parser import Segment, Via                        # noqa: E402
-from pcb_modification import remove_route_from_pcb_data      # noqa: E402
+from pcb_modification import (add_route_to_pcb_data,         # noqa: E402
+                              remove_route_from_pcb_data)
 from single_ended_routing import (lands_on_branch, on_branch,  # noqa: E402
                                   register_branch)
-_pcb = types.SimpleNamespace(segments=[], vias=[])
+_pcb = types.SimpleNamespace(segments=[], vias=[], pads_by_net={}, nets={})
 _br = Segment(0.0, 0.0, 10.0, 0.0, 0.2, 'F.Cu', 5)
 _pcb.segments.append(_br)
 register_branch(_pcb, 5, [_br], [], None)
@@ -109,6 +110,9 @@ check("a via clear of the branch doesn't", not lands_on_branch(_pcb, 5, [], [_vi
 remove_route_from_pcb_data(_pcb, {'new_segments': [_br], 'new_vias': []})
 check("removing the branch's copper forgets the branch",
       not on_branch(_pcb, 5, 5.0, 0.0) and not lands_on_branch(_pcb, 5, [_cross]))
+add_route_to_pcb_data(_pcb, {'new_segments': [_br], 'new_vias': []})
+check("restoring it recalls the branch", lands_on_branch(_pcb, 5, [_cross]))
+remove_route_from_pcb_data(_pcb, {'new_segments': [_br], 'new_vias': []})
 from single_ended_routing import uncommit_dropped_result    # noqa: E402
 _kept_seg = Segment(0.0, 5.0, 10.0, 5.0, 0.2, 'F.Cu', 5)
 _drop_seg = Segment(0.0, 9.0, 10.0, 9.0, 0.2, 'F.Cu', 5)
