@@ -119,10 +119,9 @@ def refresh() -> None:
     # width of its routes (power_paths.pads_without_current). '0' takes every
     # pad to carry it: one order, at the net's width.
     g['POWER_TRUNK_FIRST'] = _s('KICAD_POWER_TRUNK_FIRST', '1') != '0'
-    # What the net rescue asks for a gap with no way in its own window: 2 the
-    # wider window, then another net's route of this run moved; 1 the wider
-    # window only; 0 neither.
-    g['RESCUE_FAR_WAYS'] = _i('KICAD_RESCUE_FAR_WAYS', 2)
+    # After how many nets that its far ways leave open a rescue pass asks for
+    # no more of them (net_rescue); 0 asks none, -1 sets no limit.
+    g['RESCUE_FAR_TRIES'] = _i('KICAD_RESCUE_FAR_TRIES', -1)
     # KICAD_FINGER_EXITS: each finger of a mating edge connector keeps its EXIT -- its column, a millimetre
     # inward from its inner end -- free of other nets' vias (net_keepouts.derive_finger_bands 'exit'): a via at one
     # face's finger tip walls the facing finger on the other face, whose only way off is straight in. With it its
