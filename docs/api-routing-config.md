@@ -441,8 +441,8 @@ Three places block an island instead of pricing it (entries marked `'block'`,
 `pour_guard.blocking`): the joined piece that the cut-pour repair
 (`pour_cut_exchange`) holds while it moves a route, the base map of a
 `KICAD_PLAN_TOGETHER` plan, and a run with `KICAD_POUR_BARRIER_BLOCK=1`, which
-the bus step (`awx_settings.ROUTER_ENV`) sets for its route.py calls. A pad tap
-that would enter a blocked island is refused.
+the bus step (`awx_settings.ROUTER_ENV`) sets for its route.py calls that lay
+routes. A pad tap that would enter a blocked island is refused.
 The account is in `JSON_SUMMARY.pour_guard`:
 
 ```json

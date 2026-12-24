@@ -12,8 +12,8 @@ one. These block them (pour_guard.blocking):
     plan takes both nets round the pour;
   * a run with KICAD_POUR_BARRIER_BLOCK=1: SIG2, whose only way is across the
     pour, stays open, and no pour_cuts row is written. The bus step sets it
-    for its route.py calls (awx_settings.ROUTER_ENV), because it throws away a
-    run with such a row;
+    for its route.py calls (awx_settings.ROUTER_ENV), because its router step
+    throws away a run with such a row;
   * a pad tap, which keeps a via inside a priced island as its last resort.
     With a blocked one the pad stays untapped.
 
@@ -195,8 +195,8 @@ def test_tap_stays_out_of_a_blocked_island(tmp):
 
 
 def test_bus_step_blocks():
-    """Every route.py run of the bus step has the knob: the calls of
-    awx/route_bus.py and the tie pass of awx/field_ties.py."""
+    """Every route.py run of the bus step that lays routes has the knob: the
+    calls of awx/route_bus.py and the tie pass of awx/field_ties.py."""
     awx = os.path.join(ROOT, 'awx')
     sys.path.insert(0, awx)
     import awx_settings
@@ -204,7 +204,7 @@ def test_bus_step_blocks():
           awx_settings.ROUTER_ENV == {'KICAD_POUR_BARRIER_BLOCK': '1'})
     src = open(os.path.join(awx, 'route_bus.py'), encoding='utf-8').read()
     calls = [m.start() for m in re.finditer(r"\[checker\('route\.py'\)", src)]
-    check("...and each route.py call of route_bus.py has it",
+    check("...and each route.py call of route_bus.py that lays routes has it",
           len(calls) >= 2 and all('awx_settings.ROUTER_ENV' in src[i:i + 900] for i in calls),
           str(len(calls)))
     src = open(os.path.join(awx, 'field_ties.py'), encoding='utf-8').read()
