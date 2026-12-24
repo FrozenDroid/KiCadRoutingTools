@@ -93,7 +93,8 @@ with the edge's span, and a hint naming the allowance instead of advising a smal
 joins. When neither the net's width nor a pad-entry neck reaches that pad, the branch is
 routed at the default width and keeps the net's width wherever it fits, however long its
 narrow stretch is. It carries only its pad's current, because no later edge of the net
-starts on, ends on or crosses its copper or its pad, in the tap phase or in the rescue. The log says
+starts on, ends on or crosses its copper or its pad, in the tap phase or in the rescue:
+their searches go around the branch. The log says
 `routed as a branch to a lone pad`. It suits a supply net whose small pads feed
 low-current parts, such as a regulator's enable divider or a decoupling capacitor, and
 the caller checks that the pad draws little current.

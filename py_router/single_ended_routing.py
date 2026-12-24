@@ -4257,7 +4257,10 @@ def on_branch(pcb_data, net_id, x, y, r=0.0) -> bool:
     """Is the point (x, y), or a disc of radius ``r`` around it, on a branch
     of ``net_id`` laid earlier: within the copper of a branch's track or via,
     or in the pad a branch feeds?"""
-    branches = _live_branches(pcb_data, net_id)
+    return _reaches_branch(_live_branches(pcb_data, net_id), x, y, r)
+
+
+def _reaches_branch(branches, x, y, r):
     if not branches:
         return False
     from check_drc import point_to_pad_distance
@@ -4278,17 +4281,20 @@ def on_branch(pcb_data, net_id, x, y, r=0.0) -> bool:
                point_to_pad_distance(x, y, p) <= 1e-9 for p in pads)
 
 
-def lands_on_branch(pcb_data, net_id, segments, vias=()) -> bool:
+def lands_on_branch(pcb_data, net_id, segments, vias=(), replaces=()) -> bool:
     """Does new copper of ``net_id`` touch a branch laid earlier: start, end
     or bend on it (on_branch), or cross its copper on a layer? Such copper
-    would send another pad's current through the branch."""
-    branches = _live_branches(pcb_data, net_id)
+    would send another pad's current through the branch. ``replaces``: ids of
+    the copper that the new copper takes the place of; the branch it is part
+    of doesn't count."""
+    branches = [b for b in _live_branches(pcb_data, net_id)
+                if not any(id(c) in replaces for c in b['copper'])]
     if not branches:
         return False
     pts = [(p, getattr(s, 'width', 0.0) / 2)
            for s in segments for p in ((s.start_x, s.start_y), (s.end_x, s.end_y))]
     pts += [((v.x, v.y), v.size / 2) for v in vias]
-    if any(on_branch(pcb_data, net_id, x, y, r) for (x, y), r in pts):
+    if any(_reaches_branch(branches, x, y, r) for (x, y), r in pts):
         return True
     from geometry_utils import (point_to_segment_distance_seg,
                                 segment_to_segment_distance_seg)
@@ -4303,6 +4309,39 @@ def lands_on_branch(pcb_data, net_id, segments, vias=()) -> bool:
             if touch:
                 return True
     return False
+
+
+@contextmanager
+def branches_blocked(obstacles, pcb_data, net_id, config):
+    """Block ``net_id``'s branches in ``obstacles`` while the body runs, so
+    that a search goes around them: new copper that touches one is refused
+    (lands_on_branch). A track or via may pass them without a gap."""
+    branches = _live_branches(pcb_data, net_id)
+    if not branches:
+        yield
+        return
+    from obstacle_map import (add_segments_list_as_obstacles,
+                              add_vias_list_as_obstacles,
+                              remove_segments_list_from_obstacles,
+                              remove_vias_list_from_obstacles)
+    copper = [c for b in branches for c in b['copper']]
+    segs = [c for c in copper if hasattr(c, 'start_x')]
+    vias = [c for c in copper if not hasattr(c, 'start_x')]
+    for pad in (b['pad'] for b in branches if b['pad'] is not None):
+        width = min(pad.size_x, pad.size_y)
+        dx, dy = (pad.size_x - width) / 2, (pad.size_y - width) / 2
+        segs += [Segment(pad.global_x - dx, pad.global_y - dy,
+                         pad.global_x + dx, pad.global_y + dy, width, layer, net_id)
+                 for layer in config.layers
+                 if layer in pad.layers or '*.Cu' in pad.layers]
+    no_gap = -config.clearance
+    add_segments_list_as_obstacles(obstacles, segs, config, no_gap)
+    add_vias_list_as_obstacles(obstacles, vias, config, no_gap)
+    try:
+        yield
+    finally:
+        remove_segments_list_from_obstacles(obstacles, segs, config, no_gap)
+        remove_vias_list_from_obstacles(obstacles, vias, config, no_gap)
 
 
 # #1452: nets an edge of which failed this run because ``--escalation off``
@@ -8244,7 +8283,8 @@ def _route_multipoint_taps_impl(
         # Hold this edge's search diagnostics until its outcome is known:
         # the via-in-pad rescue below often turns a stalled edge into a
         # routed one, and then nothing needs explaining.
-        with deferred_diagnostics(config) as _edge_diag:
+        with deferred_diagnostics(config) as _edge_diag, \
+                branches_blocked(obstacles, pcb_data, net_id, config):
             (path, tap_iterations, forward_blocked, backward_blocked, reversed_tap_path,
              _, _, necked_down, uniform_width, unblock_vias,
              unblock_segments) = _route_with_via_unblock(

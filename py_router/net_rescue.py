@@ -1154,7 +1154,7 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
     from obstacle_map import build_base_obstacle_map
     from plane_pad_tap import make_local_window
     from routing_config import GridCoord
-    from single_ended_routing import route_net_with_obstacles
+    from single_ended_routing import branches_blocked, route_net_with_obstacles
 
     d, ax, ay, bx, by = gap
     cx, cy = (ax + bx) / 2, (ay + by) / 2
@@ -1326,11 +1326,11 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
         except Exception:                                      # noqa: BLE001
             blocked_rows = None
         # (island_first: only the path is read from a rung's search)
-        result = route_net_with_obstacles(window, net_id, replace(cfg, island_first=True),
-                                          obstacles, bounds=bounds,
-                                          sources_override=src_over,
-                                          targets_override=tgt_over,
-                                          branch=branch)
+        with branches_blocked(obstacles, pcb_data, net_id, cfg):
+            result = route_net_with_obstacles(
+                window, net_id, replace(cfg, island_first=True), obstacles,
+                bounds=bounds, sources_override=src_over,
+                targets_override=tgt_over, branch=branch)
         _tally_search(stats, result)
         searched = (cfg, src_over, tgt_over, blocked_rows, result)
         if result and not result.get('failed'):

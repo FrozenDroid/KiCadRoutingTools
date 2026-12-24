@@ -6819,6 +6819,8 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
       * strands no same-net copper: mid-span via taps, pad touches, and
         T/X-touching sibling tracks hold their span un-collapsed unless the
         touch sits at a kept endpoint;
+      * touches no branch of its net (--branch-necks) but the one it is
+        part of;
       * on a net a --keep-away rule prices, puts no more track inside the
         band than the copper it replaces, measured as keep_away_report
         measures the shipped board (#2006). The router bent the staircase
@@ -6854,7 +6856,8 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
     from check_connected import check_net_connectivity
     from geometry_utils import segment_to_segment_closest_points, segments_intersect
     from single_ended_routing import (_seg_foreign_pad_dist, _seg_foreign_seg_dist,
-                                      _seg_foreign_via_dist, _seg_foreign_hole_dist)
+                                      _seg_foreign_via_dist, _seg_foreign_hole_dist,
+                                      lands_on_branch)
     from routing_defaults import NPTH_TO_TRACK_CLEARANCE
     from check_drc import (board_edge_geometry, _point_on_board,
                            _segment_to_rings_distance, point_to_pad_distance,
@@ -7455,7 +7458,12 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                             key = (x1, y1, x2, y2)
                             v = _cmemo.get(key)
                             if v is None:
-                                v = _cmemo[key] = clears(x1, y1, x2, y2, layer, net_id, w)
+                                v = _cmemo[key] = (
+                                    clears(x1, y1, x2, y2, layer, net_id, w)
+                                    and not lands_on_branch(
+                                        pcb_data, net_id,
+                                        [Segment(x1, y1, x2, y2, w, layer, net_id)],
+                                        replaces=chain_ids))
                             return v
 
                         _bmemo = {}
