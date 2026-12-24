@@ -134,6 +134,10 @@ the rest: its last step records it in the board's records (`power_roles` and
 project copy), and every route step reads it. Each judged pad is named in the
 log: `Power trunk first: N pad(s) carry no current ...`.
 
+`KICAD_POWER_TRUNK_FIRST=0` judges no pad: every edge of the net is routed in one
+order, at the net's width, and the `power_widths` disclosure measures none of its
+copper apart.
+
 ## No Tracks Beside a Pour
 
 A route step lays a poured net's tracks where the pour is cut at the time;

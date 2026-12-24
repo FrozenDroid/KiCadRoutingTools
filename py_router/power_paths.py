@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Set, Optional, Tuple
 from enum import Enum
 
+import env_knobs
 from kicad_parser import PCBData, Footprint, non_aperture_pads
 from net_queries import (  # noqa: F401  (POWER_PIN_KEYWORDS is a public re-export)
     POWER_PIN_KEYWORDS, is_power_pin, is_ground_net_name, is_power_net_name)
@@ -859,7 +860,10 @@ def pads_without_current(pcb_data, net_names, asked=(),
     automatic one) and the nets ``nets_that_may_carry_current`` cannot rule
     out (``asked``: the run's width-asked power nets). A net absent from the
     result has no such pad. Cached on ``pcb_data`` per (nets, asked): the
-    parts do not change during a route step."""
+    parts do not change during a route step. Empty with
+    KICAD_POWER_TRUNK_FIRST=0."""
+    if not env_knobs.POWER_TRUNK_FIRST:
+        return {}
     key = (frozenset(net_names), frozenset(asked or ()))
     cache = getattr(pcb_data, _CACHE_ATTR, None)
     if isinstance(cache, dict) and key in cache:

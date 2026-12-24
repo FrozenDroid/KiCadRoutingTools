@@ -115,6 +115,10 @@ def refresh() -> None:
     # routing_defaults.RESCUE_MAX_EDGES_PER_NET, which stops a net in more than 9 parts short even when every try
     # joins one. Opt-in.
     g['RESCUE_TRIES_BY_PARTS'] = _opt_in('KICAD_RESCUE_TRIES_BY_PARTS')
+    # Which pads of a --power-nets net carry current decides the order and the
+    # width of its routes (power_paths.pads_without_current). '0' takes every
+    # pad to carry it: one order, at the net's width.
+    g['POWER_TRUNK_FIRST'] = _s('KICAD_POWER_TRUNK_FIRST', '1') != '0'
     # KICAD_FINGER_EXITS: each finger of a mating edge connector keeps its EXIT -- its column, a millimetre
     # inward from its inner end -- free of other nets' vias (net_keepouts.derive_finger_bands 'exit'): a via at one
     # face's finger tip walls the facing finger on the other face, whose only way off is straight in. With it its
