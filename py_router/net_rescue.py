@@ -3182,7 +3182,8 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
         # copper. What it buys is a join, and a join that leaves its net open
         # leaves the net in every one of those passes all the same. So the
         # net's gaps are asked in their own windows first, every one (turn 0);
-        # then the far ways' turn (2) asks the far window and a move for each
+        # then the far ways' turn (2; 1 under KICAD_RESCUE_FAR_WAYS=1, which
+        # asks no move; none under 0) asks the far window and a move for each
         # gap whose own window has none, as one transaction: the board as it
         # stood before the first far ask (`far_mark`, other nets' routes a
         # move takes included) comes back unless the net ends whole. A join in
@@ -3220,11 +3221,11 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
             # any other gap is a try of its own)
             gaps = [g for g in gaps if attempts < tries or (turn and seen.get(g[0]) == 1)]
             if not gaps:
-                if turn:
+                if turn or env_knobs.RESCUE_FAR_WAYS < 1:
                     break
                 # (the far ways' turn: each gap asked from the ask after the
                 # last it had in vain)
-                turn = 2
+                turn = min(env_knobs.RESCUE_FAR_WAYS, 2)
                 failed_gaps = {k for k, v in seen.items() if v == 'undone'}
                 continue
             gaps.sort(key=lambda g: g[1][0])
@@ -3251,7 +3252,7 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
             _gap_pad = comp_pads[gap_cid][0] if _lone else None
             # The asks the gap has in this turn, from the first it has not had
             # in vain: its own window; in the far ways' turn, the far window
-            # and a move.
+            # and, in turn 2, a move.
             result = used_cfg = None
             poured, moved = {}, {}
             ask = seen.get(key, 0)
