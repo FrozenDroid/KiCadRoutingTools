@@ -164,6 +164,22 @@ def test_knob_leaves_the_net_open(tmp):
           str(mins))
 
 
+def test_knob_values():
+    import env_knobs
+    saved = os.environ.pop('KICAD_POUR_BARRIER_BLOCK', None)
+    try:
+        for value, blocks in (('1', True), ('0', False)):
+            os.environ['KICAD_POUR_BARRIER_BLOCK'] = value
+            env_knobs.refresh()
+            check(f"KICAD_POUR_BARRIER_BLOCK={value} {'blocks' if blocks else 'does not block'}",
+                  env_knobs.POUR_BARRIER_BLOCK is blocks)
+    finally:
+        os.environ.pop('KICAD_POUR_BARRIER_BLOCK', None)
+        if saved is not None:
+            os.environ['KICAD_POUR_BARRIER_BLOCK'] = saved
+        env_knobs.refresh()
+
+
 def test_tap_stays_out_of_a_blocked_island(tmp):
     import pour_guard
     import single_ended_routing as ser
@@ -218,6 +234,7 @@ def main():
         test_plan_goes_round_the_pour(tmp)
         test_knob_leaves_the_net_open(tmp)
         test_tap_stays_out_of_a_blocked_island(tmp)
+    test_knob_values()
     test_bus_step_blocks()
     print(f"FAILED: {failures}" if failures else "ALL OK")
     return 1 if failures else 0

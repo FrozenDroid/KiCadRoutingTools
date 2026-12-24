@@ -298,7 +298,7 @@ def refresh() -> None:
     # ...or '1' blocks such an island instead, so a net with no other way
     # stays open: for a caller that throws away a run that cut a pour
     # (awx_settings.ROUTER_ENV).
-    g['POUR_BARRIER_BLOCK'] = _truthy('KICAD_POUR_BARRIER_BLOCK')
+    g['POUR_BARRIER_BLOCK'] = _opt_in('KICAD_POUR_BARRIER_BLOCK')
     g['PLANE_PARTIAL_RESTORE'] = _s('KICAD_PLANE_PARTIAL_RESTORE') == '1'
     g['DUMP_BATCH_KWARGS_CONTINUE'] = _s('KICAD_DUMP_BATCH_KWARGS_CONTINUE') == '1'
     # #530 replay compatibility: read --clearance the pre-#530 way (#439), as a
